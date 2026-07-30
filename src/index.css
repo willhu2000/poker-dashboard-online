@@ -258,6 +258,13 @@ h1, h2, h3 { font-weight: 700; letter-spacing: -0.02em; }
   aspect-ratio: unset;
   height: 400px;
 }
+/* Double-wide card: only once `auto-fill` actually yields ≥2 columns, otherwise
+   `span 2` invents an implicit column and overflows the page. */
+@media (min-width: 900px) {
+  .chart-card-x2 { grid-column: span 2; }
+  .chart-card-x2 .range-grid,
+  .chart-card-x2 .range-legend { max-width: 560px; }
+}
 .chart-card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -422,6 +429,102 @@ h1, h2, h3 { font-weight: 700; letter-spacing: -0.02em; }
   color: var(--muted);
   text-align: center;
   margin: 2px 0 0;
+}
+
+/* Filter sidebar */
+.range-panel {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+.range-side {
+  flex: 0 0 168px;
+  border-right: 1px solid var(--border);
+  padding-right: 14px;
+}
+.range-main { flex: 1; min-width: 0; }
+.range-fgroup { margin-bottom: 12px; }
+.range-flabel {
+  font-size: 0.62rem;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+  font-weight: 700;
+  margin-bottom: 5px;
+}
+.range-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.range-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.68rem;
+  font-family: inherit;
+  padding: 3px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--surface2);
+  color: var(--muted);
+  cursor: pointer;
+}
+.range-chip:hover { border-color: var(--accent); }
+.range-chip .range-box {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  border: 1px solid #4a4f80;
+}
+.range-chip.on {
+  background: #2a2b52;
+  border-color: var(--accent);
+  color: var(--text);
+}
+.range-chip.on .range-box { background: var(--accent); border-color: var(--accent); }
+.range-seg {
+  display: inline-flex;
+  flex-wrap: wrap;            /* narrow sidebar: wrap whole buttons, never labels */
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.range-seg button {
+  white-space: nowrap;
+  padding: 3px 9px;
+  font-size: 0.68rem;
+  font-family: inherit;
+  color: var(--muted);
+  background: none;
+  border: 0;
+  border-right: 1px solid var(--border);
+  cursor: pointer;
+}
+.range-seg button:last-child { border-right: 0; }
+.range-seg button.on { background: var(--accent); color: #fff; font-weight: 700; }
+.range-count { font-size: 0.7rem; color: var(--muted); margin-bottom: 10px; }
+.range-reset {
+  background: none;
+  border: 0;
+  color: var(--accent);
+  font-size: 0.7rem;
+  font-family: inherit;
+  cursor: pointer;
+  padding: 0 0 0 6px;
+}
+.range-empty {
+  padding: 32px 8px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+@media (max-width: 899px) {
+  .range-panel { flex-direction: column; }
+  .range-side {
+    flex: 1 1 auto;
+    width: 100%;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    padding-right: 0;
+    padding-bottom: 12px;
+  }
 }
 
 /* ── Tooltip custom ── */

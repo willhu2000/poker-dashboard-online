@@ -245,3 +245,101 @@ export const SIDE_POT_HAND = makeRows([
   'The player "Bob @ b" quits the game with a stack of 825',
   'The player "Carol @ c" quits the game with a stack of 825',
 ]);
+
+// Preflop context: hand #1 is a limped 4-way pot (Dan folds, Alice completes the
+// SB, Bob gets a free BB check); hand #2 is a walk (everyone folds to the BB).
+// Chips are internally consistent, so net-per-hand sums to zero in both hands.
+// Seats Alice #1, Bob #2, Carol #3, Dan #4. Hand #1 dealer Dan → Alice SB,
+// Bob BB, Carol LP, Dan BTN. Hand #2 dealer Alice → Bob SB, Carol BB, Dan LP.
+export const PREFLOP_CONTEXT_HAND = makeRows([
+  'The player "Alice @ a" joined the game with a stack of 1000',
+  'The player "Bob @ b" joined the game with a stack of 1000',
+  'The player "Carol @ c" joined the game with a stack of 1000',
+  'The player "Dan @ d" joined the game with a stack of 1000',
+  '-- starting hand #1 (id: pc1)',
+  'Player stacks: #1 "Alice @ a" (1000) | #2 "Bob @ b" (1000) | #3 "Carol @ c" (1000) | #4 "Dan @ d" (1000)',
+  '"Dan @ d" is the dealer',
+  '"Alice @ a" posts a small blind of 5',
+  '"Bob @ b" posts a big blind of 10',
+  '"Carol @ c" calls 10',            // limp, no raise outstanding
+  '"Dan @ d" folds',                 // fold from the button
+  '"Alice @ a" calls 10',            // SB completing → limp
+  '"Bob @ b" checks',                // BB free flop → bb-check
+  'Flop:  [2♠, 7♥, 9♦]',
+  '"Alice @ a" checks',
+  '"Bob @ b" checks',
+  '"Carol @ c" checks',
+  'Turn:  [2♠, 7♥, 9♦, K♣]',
+  '"Alice @ a" checks',
+  '"Bob @ b" checks',
+  '"Carol @ c" checks',
+  'River:  [2♠, 7♥, 9♦, K♣, 3♥]',
+  '"Alice @ a" checks',
+  '"Bob @ b" checks',
+  '"Carol @ c" checks',
+  '"Bob @ b" collected 30 from pot',
+  '-- ending hand #1 --',
+  '-- starting hand #2 (id: pc2)',
+  'Player stacks: #1 "Alice @ a" (990) | #2 "Bob @ b" (1020) | #3 "Carol @ c" (990) | #4 "Dan @ d" (1000)',
+  '"Alice @ a" is the dealer',
+  '"Bob @ b" posts a small blind of 5',
+  '"Carol @ c" posts a big blind of 10',
+  '"Dan @ d" folds',
+  '"Alice @ a" folds',
+  '"Bob @ b" folds',
+  '"Carol @ c" collected 15 from pot',   // a walk — Carol never acts
+  '-- ending hand #2 --',
+]);
+
+// Heads-up: the dealer posts the small blind, so the only positions that exist
+// are BTN (the dealer/SB) and BB. Nobody is ever labelled SB two-handed.
+export const HEADSUP_HAND = makeRows([
+  'The player "Alice @ a" joined the game with a stack of 1000',
+  'The player "Bob @ b" joined the game with a stack of 1000',
+  '-- starting hand #1 (id: hu1)',
+  'Player stacks: #1 "Alice @ a" (1000) | #2 "Bob @ b" (1000)',
+  '"Alice @ a" is the dealer',
+  '"Alice @ a" posts a small blind of 5',
+  '"Bob @ b" posts a big blind of 10',
+  '"Alice @ a" raises to 30',
+  '"Bob @ b" calls 30',
+  'Flop:  [2♠, 7♥, 9♦]',
+  '"Bob @ b" checks',
+  '"Alice @ a" checks',
+  'Turn:  [2♠, 7♥, 9♦, K♣]',
+  '"Bob @ b" checks',
+  '"Alice @ a" checks',
+  'River:  [2♠, 7♥, 9♦, K♣, 3♥]',
+  '"Bob @ b" checks',
+  '"Alice @ a" checks',
+  '"Alice @ a" shows a A♣, A♦.',
+  '"Bob @ b" shows a K♠, Q♦.',
+  '"Alice @ a" collected 60 from pot',
+  '-- ending hand #1 --',
+]);
+
+// A player who is dealt in (present in the stacks line) but never acts — sat out
+// or already all in. Their entry is 'unknown', not 'bb-check'. Seats Alice #1,
+// Bob #2, Zed #3 with Bob as dealer → Alice BB, Bob BTN, Zed SB.
+export const SITOUT_HAND = makeRows([
+  'The player "Alice @ a" joined the game with a stack of 1000',
+  'The player "Bob @ b" joined the game with a stack of 1000',
+  'The player "Zed @ z" joined the game with a stack of 1000',
+  '-- starting hand #1 (id: so1)',
+  'Player stacks: #1 "Alice @ a" (1000) | #2 "Bob @ b" (1000) | #3 "Zed @ z" (1000)',
+  '"Bob @ b" is the dealer',
+  '"Alice @ a" posts a big blind of 10',
+  '"Bob @ b" calls 10',
+  '"Alice @ a" checks',
+  'Flop:  [2♠, 7♥, 9♦]',
+  '"Alice @ a" checks',
+  '"Bob @ b" checks',
+  'Turn:  [2♠, 7♥, 9♦, K♣]',
+  '"Alice @ a" checks',
+  '"Bob @ b" checks',
+  'River:  [2♠, 7♥, 9♦, K♣, 3♥]',
+  '"Alice @ a" checks',
+  '"Bob @ b" checks',
+  '"Bob @ b" collected 20 from pot',
+  '-- ending hand #1 --',
+]);

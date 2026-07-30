@@ -295,7 +295,7 @@ Manages the persistence layer. Sessions are stored as a JSON array under the `"p
 
 For a single session, it tags every `handsHistory`, `badBeats`, and `suckOuts` entry with `sessionId` and `sessionDate` (needed so the merged-view hand table can show which session each hand came from) and returns the stats unchanged.
 
-For multiple sessions, it sums all accumulator fields (handsDealt, vpipHands, totalBetsRaises, etc.), concatenates array fields (shownHands, rangeHands, handsHistory, badBeats, suckOuts), merges `handCategories` maps, and recomputes all derived percentage metrics from the combined accumulators.
+For multiple sessions, it sums all accumulator fields (handsDealt, vpipHands, totalBetsRaises, etc.), concatenates array fields (shownHands, handsHistory, badBeats, suckOuts), merges `handCategories` maps, and recomputes all derived percentage metrics from the combined accumulators.
 
 ---
 
@@ -501,6 +501,8 @@ A saved session in localStorage has this shape:
 Each player entry inside `stats.players` contains:
 - Raw accumulators: `vpipHands`, `pfrHands`, `preflopFolds`, `totalBetsRaises`, `totalCalls`, `totalChecks`, `handsDealt`, `handsWon`, `buyIns`, `cashOut`, `allHandsShown`, `premiumHandsShown`
 - Derived percentages: `vpip`, `pfr`, `preflopFoldPct`, `winRate`, `af`, `netChips`, `luckiness`, `tightness`
-- Arrays: `shownHands`, `handCategories`, `rangeHands`, `handsHistory`, `badBeats`, `suckOuts`
+- Arrays: `shownHands`, `handCategories`, `handsHistory`, `badBeats`, `suckOuts`
+
+Each `handsHistory` entry also carries the preflop context the range grid filters on: `pos` (BTN/SB/BB/LP/MP/EP), `entry` (`raise`/`3bet`/`limp`/`call-raise`/`bb-check`/`fold`/`unknown`), `investedBb`, `sawFlop` and `netChipsThisHand`.
 
 Each `handsHistory` entry (and each bad beat / suck-out) carries `sessionId` and `sessionDate` so the merged-view hand table can show which session a hand came from.

@@ -47,7 +47,9 @@ function positionsFor(hand) {
     const offset = (i - dealerIdx + n) % n; // 0 = button, 1 = SB, 2 = BB, …
     let label;
     if (offset === 0) label = 'BTN';
-    else if (offset === 1) label = n === 2 ? 'BTN' : 'SB'; // heads-up: button is SB
+    // Heads-up the dealer IS the small blind, so the other seat is the big
+    // blind — two-handed hands only ever produce BTN and BB, never SB.
+    else if (offset === 1) label = n === 2 ? 'BB' : 'SB';
     else if (offset === 2) label = 'BB';
     else if (offset === n - 1) label = 'LP';               // cutoff
     else label = (offset - 3) < (n - 3) / 2 ? 'EP' : 'MP'; // split the middle
@@ -86,6 +88,81 @@ function accumulatePreflopAggression(hand, getPlayer) {
     agg.cbetOpp++;
     if (firstFlopBettor === lastPreflopRaiser) agg.cbets++;
   }
+}
+
+// Actions whose logged amount is a street TOTAL. PokerNow reports `calls X`,
+// `raises to X` and `bets X` as the player's commitment for that street, and the
+// blinds are the first such commitment — so a street's contribution is the max
+// amount seen on it, never the sum.
+const COMMIT_ACTIONS = new Set(['post-sb', 'post-bb', 'call', 'raise', 'bet']);
+
+// How each dealt player entered the pot preflop, what it cost them, and where
+// they sat. `entry` is a mutually exclusive taxonomy:
+//   fold       folded at any point preflop — wins over everything, they're gone
+//   3bet       raised while already facing a raise
+//   raise      made the first voluntary raise/bet
+//   call-raise called after a raise
+//   limp       called with no raise outstanding (includes the SB completing)
+//   bb-check   only ever posted a blind and/or checked (BB free flop, or a walk)
+//   unknown    dealt in but never acted (sat out, or already all in)
+// Otherwise the FIRST voluntary action decides, so a limper who later folds to a
+// raise is a 'fold' (they saw no flop) but a limper who calls a raise stays a
+// 'limp' (that is how they entered).
+// Returns { name: { pos, entry, investedBb, sawFlop } }.
+function preflopContextFor(hand, positions) {
+  const ctx = {};
+  const committed = {};   // name → max preflop street total
+  const acted = {};       // name → posted a blind or checked preflop
+  for (const name of Object.keys(hand.players)) {
+    ctx[name] = { pos: positions[name] ?? null, entry: null, investedBb: null, sawFlop: false };
+  }
+
+  let raises = 0; // voluntary raises/bets seen so far preflop
+  for (const ev of hand.actionLog) {
+    if (ev.type !== 'action' || ev.street !== 'preflop') continue;
+    const c = ctx[ev.player];
+    if (!c) continue;
+    if (COMMIT_ACTIONS.has(ev.action) && ev.amount != null) {
+      committed[ev.player] = Math.max(committed[ev.player] || 0, ev.amount);
+    }
+    if (ev.action === 'post-sb' || ev.action === 'post-bb' || ev.action === 'check') {
+      acted[ev.player] = true;
+      continue; // never a voluntary entry
+    }
+    if (ev.action === 'fold') { c.entry = 'fold'; continue; }
+    if (c.entry === 'fold') continue;
+    if (ev.action === 'call') {
+      if (c.entry === null) c.entry = raises > 0 ? 'call-raise' : 'limp';
+    } else if (ev.action === 'raise' || ev.action === 'bet') {
+      if (c.entry === null) c.entry = raises > 0 ? '3bet' : 'raise';
+      raises++; // counted even on a re-raise by the same player
+    }
+  }
+
+  const reachedFlop = hand.board.length >= 3;
+  for (const [name, c] of Object.entries(ctx)) {
+    if (c.entry === null) c.entry = acted[name] ? 'bb-check' : 'unknown';
+    if (hand.bbSize) c.investedBb = +((committed[name] || 0) / hand.bbSize).toFixed(2);
+    c.sawFlop = reachedFlop && c.entry !== 'fold' && c.entry !== 'unknown';
+  }
+  return ctx;
+}
+
+// Total chips each dealt player put in across every street. Amounts are street
+// totals (see COMMIT_ACTIONS), so take the max per street and sum the streets.
+function committedByPlayer(hand) {
+  const perStreet = {}; // name → { street: maxAmount }
+  for (const ev of hand.actionLog) {
+    if (ev.type !== 'action' || !COMMIT_ACTIONS.has(ev.action) || ev.amount == null) continue;
+    const streets = perStreet[ev.player] || (perStreet[ev.player] = {});
+    const s = ev.street || 'preflop';
+    streets[s] = Math.max(streets[s] || 0, ev.amount);
+  }
+  const out = {};
+  for (const [name, streets] of Object.entries(perStreet)) {
+    out[name] = Object.values(streets).reduce((a, b) => a + b, 0);
+  }
+  return out;
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -153,8 +230,6 @@ export function analyseLog(rows, viewerName = null) {
         bbCounts: {},
         // Head-to-head showdown record vs each opponent: { name: { w, l } }.
         vsOpponents: {},
-        // preflop range tracking (all observed hole cards)
-        rangeHands: [],
         // full hand history (all dealt hands, showdown or not)
         handsHistory: [],
         // detected bad beats (hands where this player lost with a strong hand)
@@ -174,6 +249,8 @@ export function analyseLog(rows, viewerName = null) {
 
     const dealtNames = Object.keys(hand.players);
     const positions = positionsFor(hand);
+    const preflop = preflopContextFor(hand, positions);
+    const committed = committedByPlayer(hand);
     // Prepend a `players` meta entry (seats, starting stacks, positions, blinds)
     // so the hand replayer can draw the table. Consumers that walk the log for
     // actions ignore non-action entries.
@@ -283,7 +360,6 @@ export function analyseLog(rows, viewerName = null) {
         p.shownHands.push({ c1, c2, won, hand: hand.number });
         p.handCategories[cat] = (p.handCategories[cat] || 0) + 1;
         p.allHandsShown++;
-        p.rangeHands.push({ c1, c2 });
         if (cat.startsWith('Premium') || cat.startsWith('Strong Pair') || cat === 'Strong Ace (AQs/AJs)') {
           p.premiumHandsShown++;
         }
@@ -308,7 +384,6 @@ export function analyseLog(rows, viewerName = null) {
         if (!hand.shownCards[viewerName]) {
           p.allHandsShown++;
           p.handCategories[cat] = (p.handCategories[cat] || 0) + 1;
-          p.rangeHands.push({ c1, c2 });
           if (cat.startsWith('Premium') || cat.startsWith('Strong Pair')) {
             p.premiumHandsShown++;
           }
@@ -454,6 +529,14 @@ export function analyseLog(rows, viewerName = null) {
         isCooler,
         myHandName,
         winnerHandName,
+        // Preflop context (v9) — drives the range grid's filters.
+        pos: preflop[name]?.pos ?? null,
+        entry: preflop[name]?.entry ?? 'unknown',
+        investedBb: preflop[name]?.investedBb ?? null,
+        sawFlop: preflop[name]?.sawFlop ?? false,
+        // Chips this hand actually cost or made: take-home minus every street
+        // committed. Negative on a loss.
+        netChipsThisHand: (wonAmount ?? 0) - (committed[name] ?? 0),
         dealer: hand.dealer,
         sb: hand.sb,
         bb: hand.bb,

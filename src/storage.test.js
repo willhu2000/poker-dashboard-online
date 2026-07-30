@@ -61,3 +61,53 @@ describe('idb low-level round-trip', () => {
     expect(await idbGetAll()).toEqual([]);
   });
 });
+
+describe('v9 migration', () => {
+  it('re-derives preflop context for a stored session with a rawLog', async () => {
+    await idbClear();
+    // A v8 record whose stats predate the preflop-context fields, but which kept
+    // its raw CSV — migrateRecords must re-analyse it up to v9.
+    const csv = 'entry,at,order\n'
+      + [
+        'The player "Alice @ a" joined the game with a stack of 1000',
+        'The player "Bob @ b" joined the game with a stack of 1000',
+        '-- starting hand #1 (id: v9a)',
+        'Player stacks: #1 "Alice @ a" (1000) | #2 "Bob @ b" (1000)',
+        '"Alice @ a" is the dealer',
+        '"Alice @ a" posts a small blind of 5',
+        '"Bob @ b" posts a big blind of 10',
+        '"Alice @ a" raises to 30',
+        '"Bob @ b" folds',
+        '"Alice @ a" collected 40 from pot',
+        '-- ending hand #1 --',
+      ].map((e, i) => `"${e}",2026-02-11T20:00:00.000Z,${i + 1}`).join('\n');
+
+    await idbPut({
+      id: 'legacy-v8',
+      fileName: 'poker-02-11-2026',
+      gameDate: '2026-02-11',
+      uploadedAt: new Date().toISOString(),
+      handCount: 1,
+      playerNames: ['Alice', 'Bob'],
+      viewerName: 'Alice',
+      contentHash: 'v9hash',
+      schemaVersion: 8,
+      stats: { players: {}, handCount: 1 },
+      rawLog: csv,
+    });
+
+    const records = await idbGetAll();
+    expect(records[0].schemaVersion).toBe(8); // stored as v8
+
+    // A fresh module instance is needed because initSessions() is memoised.
+    const sessions = await import('./sessions.js?v9');
+    await sessions.initSessions();
+    const migrated = sessions.loadSessions().find(s => s.id === 'legacy-v8');
+    expect(migrated.schemaVersion).toBe(9);
+    const hand = migrated.stats.players.Alice.handsHistory[0];
+    expect(hand.entry).toBe('raise');
+    expect(hand.pos).toBe('BTN'); // heads-up, the dealer is the small blind
+    expect(hand.investedBb).toBe(3);
+    expect(hand.netChipsThisHand).toBe(10); // collected 40, committed 30
+  });
+});
