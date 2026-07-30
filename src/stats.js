@@ -58,6 +58,117 @@ function positionsFor(hand) {
   return out;
 }
 
+// Exact chips in/out per player for one hand, derived from the action log.
+// `call`/`raise` amounts are "to" totals for the street, so deltas need
+// per-street bet tracking (same model as the replayer). Returns name → net.
+function chipDeltas(actionLog) {
+  const streetBet = {};
+  const net = {};
+  for (const ev of actionLog) {
+    if (ev.type === 'street') { for (const k of Object.keys(streetBet)) streetBet[k] = 0; continue; }
+    if (ev.type !== 'action') continue;
+    const amt = ev.amount || 0;
+    const name = ev.player;
+    if (!(name in net)) { net[name] = 0; streetBet[name] = 0; }
+    if (ev.action === 'post-sb' || ev.action === 'post-bb' || ev.action === 'bet') {
+      net[name] -= amt; streetBet[name] += amt;
+    } else if (ev.action === 'post-dead-sb') {
+      net[name] -= amt; // dead money: goes in the pot but doesn't count toward calling
+    } else if (ev.action === 'call' || ev.action === 'raise') {
+      const d = Math.max(0, amt - streetBet[name]);
+      net[name] -= d; streetBet[name] += d;
+    } else if (ev.action === 'return') {
+      net[name] += amt; streetBet[name] = Math.max(0, streetBet[name] - amt);
+    } else if (ev.action === 'collect') {
+      net[name] += amt;
+    }
+  }
+  return net;
+}
+
+// How each dealt player entered the pot preflop, what it cost them, and where
+// they sat. `entry` is a mutually exclusive taxonomy:
+//   fold       folded at any point preflop — wins over everything, they're gone
+//   3bet       raised while already facing a raise
+//   raise      made the first voluntary raise/bet
+//   call-raise called after a raise
+//   limp       called with no raise outstanding (includes the SB completing)
+//   bb-check   only ever posted a blind and/or checked (BB free flop, or a walk)
+//   unknown    dealt in but never acted (sat out, or already all in)
+// Otherwise the FIRST voluntary action decides, so a limper who later folds to a
+// raise is a 'fold' (they saw no flop) but a limper who calls a raise stays a
+// 'limp' (that is how they entered).
+// Chip accounting mirrors chipDeltas(): call/raise amounts are "to" totals for
+// the street, a dead small blind is pot money that never counts toward calling,
+// and an uncalled bet comes back.
+// Returns { name: { pos, entry, investedBb, sawFlop } }.
+function preflopContextFor(hand, positions) {
+  const ctx = {};
+  const invested = {};   // exact chips committed preflop
+  const streetBet = {};  // matched so far this street (preflop is one street)
+  const acted = {};      // posted a blind or checked — never a voluntary entry
+  for (const name of Object.keys(hand.players)) {
+    ctx[name] = { pos: positions[name] ?? null, entry: null, investedBb: null, sawFlop: false };
+  }
+
+  let raises = 0; // voluntary raises/bets seen so far preflop
+  for (const ev of hand.actionLog) {
+    if (ev.type !== 'action' || ev.street !== 'preflop') continue;
+    const c = ctx[ev.player];
+    if (!c) continue;
+    const name = ev.player;
+    const amt = ev.amount || 0;
+    if (!(name in invested)) { invested[name] = 0; streetBet[name] = 0; }
+
+    if (ev.action === 'post-sb' || ev.action === 'post-bb' || ev.action === 'bet') {
+      invested[name] += amt; streetBet[name] += amt;
+    } else if (ev.action === 'post-dead-sb') {
+      invested[name] += amt; // in the pot, but not matched toward the current bet
+    } else if (ev.action === 'call' || ev.action === 'raise') {
+      const d = Math.max(0, amt - streetBet[name]);
+      invested[name] += d; streetBet[name] += d;
+    } else if (ev.action === 'return') {
+      invested[name] -= amt; streetBet[name] = Math.max(0, streetBet[name] - amt);
+    }
+
+    if (ev.action === 'post-sb' || ev.action === 'post-bb'
+      || ev.action === 'post-dead-sb' || ev.action === 'check') {
+      acted[name] = true;
+      continue;
+    }
+    if (ev.action === 'fold') { c.entry = 'fold'; continue; }
+    if (c.entry === 'fold') continue;
+    if (ev.action === 'call') {
+      if (c.entry === null) c.entry = raises > 0 ? 'call-raise' : 'limp';
+    } else if (ev.action === 'raise' || ev.action === 'bet') {
+      if (c.entry === null) c.entry = raises > 0 ? '3bet' : 'raise';
+      raises++; // counted even on a re-raise by the same player
+    }
+  }
+
+  const reachedFlop = hand.board.length >= 3;
+  for (const [name, c] of Object.entries(ctx)) {
+    if (c.entry === null) c.entry = acted[name] ? 'bb-check' : 'unknown';
+    if (hand.bbSize) c.investedBb = +(Math.max(0, invested[name] || 0) / hand.bbSize).toFixed(2);
+    c.sawFlop = reachedFlop && c.entry !== 'fold' && c.entry !== 'unknown';
+  }
+  return ctx;
+}
+
+// Streets (of those dealt) where `cards` beat `oppCards` outright — used to
+// tell a true bad beat ("ahead until the river") from a hand that was never
+// in front. Scores are kicker-aware via bestHand.
+function streetsAhead(cards, oppCards, board) {
+  const out = [];
+  for (const [street, n] of [['flop', 3], ['turn', 4], ['river', 5]]) {
+    if (board.length < n) break;
+    const mine = bestHand(cards, board.slice(0, n));
+    const theirs = bestHand(oppCards, board.slice(0, n));
+    if (mine && theirs && mine.score > theirs.score) out.push(street);
+  }
+  return out;
+}
+
 // Walk a hand's action log to credit 3-bet (a preflop re-raise facing one open)
 // and continuation-bet (the preflop aggressor making the first flop bet)
 // opportunities + actions. Approximations suitable for a home-game tool.
@@ -88,81 +199,6 @@ function accumulatePreflopAggression(hand, getPlayer) {
     agg.cbetOpp++;
     if (firstFlopBettor === lastPreflopRaiser) agg.cbets++;
   }
-}
-
-// Actions whose logged amount is a street TOTAL. PokerNow reports `calls X`,
-// `raises to X` and `bets X` as the player's commitment for that street, and the
-// blinds are the first such commitment — so a street's contribution is the max
-// amount seen on it, never the sum.
-const COMMIT_ACTIONS = new Set(['post-sb', 'post-bb', 'call', 'raise', 'bet']);
-
-// How each dealt player entered the pot preflop, what it cost them, and where
-// they sat. `entry` is a mutually exclusive taxonomy:
-//   fold       folded at any point preflop — wins over everything, they're gone
-//   3bet       raised while already facing a raise
-//   raise      made the first voluntary raise/bet
-//   call-raise called after a raise
-//   limp       called with no raise outstanding (includes the SB completing)
-//   bb-check   only ever posted a blind and/or checked (BB free flop, or a walk)
-//   unknown    dealt in but never acted (sat out, or already all in)
-// Otherwise the FIRST voluntary action decides, so a limper who later folds to a
-// raise is a 'fold' (they saw no flop) but a limper who calls a raise stays a
-// 'limp' (that is how they entered).
-// Returns { name: { pos, entry, investedBb, sawFlop } }.
-function preflopContextFor(hand, positions) {
-  const ctx = {};
-  const committed = {};   // name → max preflop street total
-  const acted = {};       // name → posted a blind or checked preflop
-  for (const name of Object.keys(hand.players)) {
-    ctx[name] = { pos: positions[name] ?? null, entry: null, investedBb: null, sawFlop: false };
-  }
-
-  let raises = 0; // voluntary raises/bets seen so far preflop
-  for (const ev of hand.actionLog) {
-    if (ev.type !== 'action' || ev.street !== 'preflop') continue;
-    const c = ctx[ev.player];
-    if (!c) continue;
-    if (COMMIT_ACTIONS.has(ev.action) && ev.amount != null) {
-      committed[ev.player] = Math.max(committed[ev.player] || 0, ev.amount);
-    }
-    if (ev.action === 'post-sb' || ev.action === 'post-bb' || ev.action === 'check') {
-      acted[ev.player] = true;
-      continue; // never a voluntary entry
-    }
-    if (ev.action === 'fold') { c.entry = 'fold'; continue; }
-    if (c.entry === 'fold') continue;
-    if (ev.action === 'call') {
-      if (c.entry === null) c.entry = raises > 0 ? 'call-raise' : 'limp';
-    } else if (ev.action === 'raise' || ev.action === 'bet') {
-      if (c.entry === null) c.entry = raises > 0 ? '3bet' : 'raise';
-      raises++; // counted even on a re-raise by the same player
-    }
-  }
-
-  const reachedFlop = hand.board.length >= 3;
-  for (const [name, c] of Object.entries(ctx)) {
-    if (c.entry === null) c.entry = acted[name] ? 'bb-check' : 'unknown';
-    if (hand.bbSize) c.investedBb = +((committed[name] || 0) / hand.bbSize).toFixed(2);
-    c.sawFlop = reachedFlop && c.entry !== 'fold' && c.entry !== 'unknown';
-  }
-  return ctx;
-}
-
-// Total chips each dealt player put in across every street. Amounts are street
-// totals (see COMMIT_ACTIONS), so take the max per street and sum the streets.
-function committedByPlayer(hand) {
-  const perStreet = {}; // name → { street: maxAmount }
-  for (const ev of hand.actionLog) {
-    if (ev.type !== 'action' || !COMMIT_ACTIONS.has(ev.action) || ev.amount == null) continue;
-    const streets = perStreet[ev.player] || (perStreet[ev.player] = {});
-    const s = ev.street || 'preflop';
-    streets[s] = Math.max(streets[s] || 0, ev.amount);
-  }
-  const out = {};
-  for (const [name, streets] of Object.entries(perStreet)) {
-    out[name] = Object.values(streets).reduce((a, b) => a + b, 0);
-  }
-  return out;
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -207,6 +243,8 @@ export function analyseLog(rows, viewerName = null) {
         lastSeenStack: 0,
         lastBuyInOrder: -1,
         lastQuitOrder: -1,
+        standUpStack: null,  // chips parked by "stand up", consumed by the re-join
+
         // street actions
         streetActions: { preflop: 0, flop: 0, turn: 0, river: 0 },
         // luck proxy: premium hands shown at showdown
@@ -215,7 +253,6 @@ export function analyseLog(rows, viewerName = null) {
         // wins
         handsWon: 0,
         handsSplit: 0,   // pots shared with ≥1 other winner
-        potsWon: 0,
         // ── Advanced analytics accumulators ──────────────────────────────────
         // Per-position counts: { h: hands, v: vpipHands, p: pfrHands, w: wins }.
         posStats: { BTN: zPos(), SB: zPos(), BB: zPos(), LP: zPos(), MP: zPos(), EP: zPos() },
@@ -250,7 +287,6 @@ export function analyseLog(rows, viewerName = null) {
     const dealtNames = Object.keys(hand.players);
     const positions = positionsFor(hand);
     const preflop = preflopContextFor(hand, positions);
-    const committed = committedByPlayer(hand);
     // Prepend a `players` meta entry (seats, starting stacks, positions, blinds)
     // so the hand replayer can draw the table. Consumers that walk the log for
     // actions ignore non-action entries.
@@ -360,7 +396,9 @@ export function analyseLog(rows, viewerName = null) {
         p.shownHands.push({ c1, c2, won, hand: hand.number });
         p.handCategories[cat] = (p.handCategories[cat] || 0) + 1;
         p.allHandsShown++;
-        if (cat.startsWith('Premium') || cat.startsWith('Strong Pair') || cat === 'Strong Ace (AQs/AJs)') {
+        // Premium = AA/KK/QQ/JJ/AK (matches the glossary and the viewer-cards
+        // branch below — keep both definitions identical or luckiness skews).
+        if (cat.startsWith('Premium') || cat.startsWith('Strong Pair')) {
           p.premiumHandsShown++;
         }
       }
@@ -392,19 +430,32 @@ export function analyseLog(rows, viewerName = null) {
     }
 
     // ── Bad beat detection ────────────────────────────────────────────────────
-    // Requires both players to show cards and a board of ≥3 cards.
-    const shownNames = Object.keys(hand.shownCards);
+    // Uses every hand we know at showdown: players who showed, plus the
+    // viewer's dealt cards when they reached showdown but mucked (PokerNow only
+    // logs the winner's "shows" line, so the viewer's big showdown losses would
+    // otherwise be invisible). A player who folded never reached showdown, so
+    // their cards (even if voluntarily shown) don't count.
+    const foldedSet = new Set(hand.actionLog
+      .filter(ev => ev.type === 'action' && ev.action === 'fold')
+      .map(ev => ev.player));
+    const handNet = chipDeltas(hand.actionLog);
+    const knownCards = { ...hand.shownCards };
+    if (viewerName && !knownCards[viewerName] && !foldedSet.has(viewerName)
+        && hand.viewerCards?.[0] && hand.viewerCards?.[1]) {
+      knownCards[viewerName] = hand.viewerCards;
+    }
+    const shownNames = Object.keys(knownCards).filter(n => !foldedSet.has(n));
     if (shownNames.length >= 2 && hand.board.length >= 3) {
       for (const loserName of shownNames) {
         if (winnerSet.has(loserName)) continue;
-        const lc = hand.shownCards[loserName];
+        const lc = knownCards[loserName];
         if (!lc || !lc[0] || !lc[1]) continue;
 
         const loserEval = bestHand(lc, hand.board);
         if (!loserEval || loserEval.rank < 2) continue; // Two Pair minimum
 
         for (const winnerName of winnerSet) {
-          const wc = hand.shownCards[winnerName];
+          const wc = knownCards[winnerName];
           if (!wc || !wc[0] || !wc[1]) continue;
 
           const winnerEval = bestHand(wc, hand.board);
@@ -416,21 +467,30 @@ export function analyseLog(rows, viewerName = null) {
             potSize,
           };
 
-          // Record on the loser as a bad beat
+          // Streets where the loser was genuinely in front — distinguishes
+          // "ahead until the river" from "was never ahead" (closer to a cooler).
+          const aheadOn = streetsAhead(lc, wc, hand.board);
+
+          // Record on the loser as a bad beat. `net` is the loser's actual
+          // chips lost this hand (negative) — pots are mostly other people's
+          // money, so "Lost <pot>" overstated every loss.
           getPlayer(loserName).badBeats.push({
             ...entry,
+            net: handNet[loserName] ?? null,
             c1: lc[0], c2: lc[1],
             myHandName: loserEval.name,
             myHandRank: loserEval.rank,
             oppName: winnerName,
             oppC1: wc[0], oppC2: wc[1],
             oppHandName: winnerEval.name,
+            aheadOn,
           });
 
           // Record on the winner as a suck-out
           const winnerWonAmount = hand.winners.find(w => w.name === winnerName)?.amount ?? potSize;
           getPlayer(winnerName).suckOuts.push({
             ...entry,
+            net: handNet[winnerName] ?? null,
             c1: wc[0], c2: wc[1],
             myHandName: winnerEval.name,
             myHandRank: winnerEval.rank,
@@ -439,6 +499,7 @@ export function analyseLog(rows, viewerName = null) {
             oppHandName: loserEval.name,
             oppHandRank: loserEval.rank, // severity = what we beat
             wonAmount: winnerWonAmount,
+            behindOn: aheadOn, // streets the winner was trailing on
           });
 
           // Record cooler when both players had strong hands
@@ -447,6 +508,7 @@ export function analyseLog(rows, viewerName = null) {
             const coolerBase = { num: hand.number, board: hand.board.slice(), potSize };
             getPlayer(loserName).coolers.push({
               ...coolerBase,
+              net: handNet[loserName] ?? null,
               c1: lc[0], c2: lc[1],
               myHandName: loserEval.name, myHandRank: loserEval.rank,
               oppName: winnerName,
@@ -456,6 +518,8 @@ export function analyseLog(rows, viewerName = null) {
             });
             getPlayer(winnerName).coolers.push({
               ...coolerBase,
+              net: handNet[winnerName] ?? null,
+              wonAmount: winnerWonAmount,
               c1: wc[0], c2: wc[1],
               myHandName: winnerEval.name, myHandRank: winnerEval.rank,
               oppName: loserName,
@@ -493,10 +557,11 @@ export function analyseLog(rows, viewerName = null) {
         .filter(([n]) => n !== name)
         .map(([n, cards]) => ({ name: n, c1: cards[0] ?? null, c2: cards[1] ?? null }));
 
-      // Evaluate final hand names for showdown hands
+      // Evaluate final hand names for hands that reached showdown — shown
+      // cards, or the viewer's known cards when they got there but mucked.
       let myHandName = null;
       let winnerHandName = null;
-      if (wasShown && c1 && c2 && hand.board.length >= 3) {
+      if (c1 && c2 && knownCards[name] && hand.board.length >= 3) {
         const myEval = bestHand([c1, c2], hand.board);
         if (myEval) myHandName = myEval.name;
         if (!won) {
@@ -510,6 +575,13 @@ export function analyseLog(rows, viewerName = null) {
         }
       }
 
+      // Keep lastSeenStack current through the hand: stacks snapshots only
+      // appear at hand *start*, so without this a player still seated when the
+      // log ends would have their final hand's win/loss dropped from netChips.
+      if (hand.players[name]?.stack != null) {
+        p.lastSeenStack = hand.players[name].stack + (handNet[name] ?? 0);
+      }
+
       p.handsHistory.push({
         num: hand.number,
         c1, c2,
@@ -519,6 +591,9 @@ export function analyseLog(rows, viewerName = null) {
         wasShown,
         wonAmount,
         potSize,
+        // Exact chips won/lost this hand (collects + returns − contributions),
+        // derived from the action log. Powers the rebuy-proof net timeline.
+        net: handNet[name] ?? 0,
         // Stack entering this hand (from the `Player stacks:` snapshot), used to
         // plot chip count over time. Null if the player wasn't in that snapshot.
         stack: hand.players[name]?.stack ?? null,
@@ -529,14 +604,11 @@ export function analyseLog(rows, viewerName = null) {
         isCooler,
         myHandName,
         winnerHandName,
-        // Preflop context (v9) — drives the range grid's filters.
+        // Preflop context (v13) — drives the range grid's filters.
         pos: preflop[name]?.pos ?? null,
         entry: preflop[name]?.entry ?? 'unknown',
         investedBb: preflop[name]?.investedBb ?? null,
         sawFlop: preflop[name]?.sawFlop ?? false,
-        // Chips this hand actually cost or made: take-home minus every street
-        // committed. Negative on a loss.
-        netChipsThisHand: (wonAmount ?? 0) - (committed[name] ?? 0),
         dealer: hand.dealer,
         sb: hand.sb,
         bb: hand.bb,
@@ -562,6 +634,10 @@ export function analyseLog(rows, viewerName = null) {
       currentHand = emptyHand();
       currentHand.number = parseInt(handStart[1], 10);
       currentHand.id = handStart[2];
+      // Newer PokerNow logs put the dealer inline here instead of emitting a
+      // separate `"X" is the dealer` row. "(dead button)" hands keep dealer null.
+      const inlineDealer = e.match(/\(dealer: "(.+?)"\)/);
+      if (inlineDealer) currentHand.dealer = extractName(inlineDealer[1]);
       continue;
     }
 
@@ -573,10 +649,25 @@ export function analyseLog(rows, viewerName = null) {
     }
 
     // ── Buy-ins / cash-outs (can happen between hands, so check before guard) ──
+    // "stand up" parks the player's chips at the table; the later "sit back" /
+    // "joined the game" re-entry is NOT a new buy-in (only a top-up above the
+    // parked stack would be). Without this, every sit-back inflates buyIns.
+    const standMatch = e.match(/^The player "(.+?)" stand up with the stack of (\d+)/);
+    if (standMatch) {
+      getPlayer(extractName(standMatch[1])).standUpStack = parseInt(standMatch[2], 10);
+      continue;
+    }
+
     const joinMatch = e.match(/^The player "(.+?)" joined the game with a stack of (\d+)/);
     if (joinMatch) {
       const p = getPlayer(extractName(joinMatch[1]));
-      p.buyIns += parseInt(joinMatch[2], 10);
+      const amount = parseInt(joinMatch[2], 10);
+      if (p.standUpStack !== null) {
+        p.buyIns += Math.max(0, amount - p.standUpStack);
+        p.standUpStack = null;
+      } else {
+        p.buyIns += amount;
+      }
       p.lastBuyInOrder = row.order;
       continue;
     }
@@ -586,6 +677,7 @@ export function analyseLog(rows, viewerName = null) {
       const p = getPlayer(extractName(quitMatch[1]));
       p.cashOut += parseInt(quitMatch[2], 10);
       p.lastQuitOrder = row.order;
+      p.standUpStack = null; // quitting while stood up cashes those chips out
       continue;
     }
 
@@ -611,7 +703,9 @@ export function analyseLog(rows, viewerName = null) {
           currentHand.players[name] = { stack };
           currentHand.seats[name] = seat; // physical seat for position ordering
           // Snapshot for end-of-log "still seated" cash-out fallback (see field comment).
-          getPlayer(name).lastSeenStack = stack;
+          const pl = getPlayer(name);
+          pl.lastSeenStack = stack;
+          pl.standUpStack = null; // dealt in again ⇒ any pending stand-up was consumed
         }
       }
       continue;
@@ -730,6 +824,22 @@ export function analyseLog(rows, viewerName = null) {
       continue;
     }
 
+    // A player returning after sitting out posts "missing"/"missed" blinds.
+    // These are extra posts on top of the real blinds, so they must not
+    // overwrite hand.sb/bb — but they do go into the pot. The missed BIG blind
+    // is live (counts toward calling, like a normal BB); the missing SMALL
+    // blind is dead money, so it gets its own action type that pot math must
+    // add to the pot without counting toward the poster's street bet.
+    const missedBlindMatch = e.match(/^"(.+?)" posts a miss(?:ing|ed) (small|big) blind of (\d+)/);
+    if (missedBlindMatch) {
+      const name = extractName(missedBlindMatch[1]);
+      const amount = parseInt(missedBlindMatch[3], 10);
+      currentHand.preflopActions[name] = currentHand.preflopActions[name] || [];
+      currentHand.preflopActions[name].push('blind');
+      currentHand.actionLog.push({ type: 'action', street: 'preflop', player: name, action: missedBlindMatch[2] === 'small' ? 'post-dead-sb' : 'post-bb', amount });
+      continue;
+    }
+
     // ── Shows a hand ────────────────────────────────────────────────────────
     const showMatch = e.match(/^"(.+?)" shows a (.+)\.$/);
     if (showMatch) {
@@ -745,6 +855,18 @@ export function analyseLog(rows, viewerName = null) {
       // Carry the shown cards on the action-log entry so the play-by-play can
       // render the actual hand ("shows A♠ K♥") instead of a generic "shows hand".
       currentHand.actionLog.push({ type: 'action', street: currentHand.street, player: name, action: 'show', cards });
+      continue;
+    }
+
+    // ── Uncalled bet returned ───────────────────────────────────────────────
+    // Emitted when a bet/raise isn't called (e.g. everyone folds). The chips go
+    // back to the bettor, so the replayer/pot math must subtract them — they
+    // were never really in the pot.
+    const returnMatch = e.match(/^Uncalled bet of (\d+) returned to "(.+?)"/);
+    if (returnMatch) {
+      const amount = parseInt(returnMatch[1], 10);
+      const name = extractName(returnMatch[2]);
+      currentHand.actionLog.push({ type: 'action', street: currentHand.street, player: name, action: 'return', amount });
       continue;
     }
 

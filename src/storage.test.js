@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { idbAvailable, idbGetAll, idbPut, idbPutMany, idbDelete, idbClear } from './idb.js';
-import { initSessions, saveSession, loadSessions, deleteSession, isDuplicate, hasOutdatedSessions } from './sessions.js';
+import { initSessions, saveSession, loadSessions, deleteSession, isDuplicate, hasOutdatedSessions, exportAllSessions, importSessions } from './sessions.js';
 import { analyseLog } from './stats.js';
 import { SPLIT_AND_SOLO } from './testFixtures.js';
 
@@ -42,6 +42,36 @@ describe('sessions storage (IndexedDB-backed cache)', () => {
   });
 });
 
+describe('backup export / import', () => {
+  it('round-trips sessions (incl. rawLog) and skips duplicates on import', async () => {
+    await initSessions();
+    const stats = analyseLog(SPLIT_AND_SOLO);
+    const id = saveSession('backup-me', stats, new Date(2026, 1, 11), 'bkhash', 'Alice', 'raw,csv\n');
+
+    const backup = await exportAllSessions();
+    expect(backup.app).toBe('poker-dashboard-backup');
+    const exported = backup.sessions.find(s => s.id === id);
+    expect(exported).toBeTruthy();
+    expect(exported.rawLog).toBe('raw,csv\n'); // full record, not the lite cache copy
+
+    // Importing the same backup is a no-op (everything already present).
+    const again = await importSessions(backup);
+    expect(again.imported).toBe(0);
+    expect(again.skipped).toBeGreaterThanOrEqual(1);
+
+    // After deleting, the backup restores the session.
+    deleteSession(id);
+    expect(loadSessions().some(s => s.id === id)).toBe(false);
+    const restored = await importSessions(backup);
+    expect(restored.imported).toBe(1);
+    expect(loadSessions().some(s => s.id === id)).toBe(true);
+  });
+
+  it('rejects files that are not backups', async () => {
+    await expect(importSessions({ nope: true })).rejects.toThrow(/backup/);
+  });
+});
+
 describe('idb low-level round-trip', () => {
   beforeEach(async () => { await idbClear(); });
 
@@ -62,16 +92,16 @@ describe('idb low-level round-trip', () => {
   });
 });
 
-describe('v9 migration', () => {
+describe('v13 migration', () => {
   it('re-derives preflop context for a stored session with a rawLog', async () => {
     await idbClear();
     // A v8 record whose stats predate the preflop-context fields, but which kept
-    // its raw CSV — migrateRecords must re-analyse it up to v9.
+    // its raw CSV — migrateRecords must re-analyse it up to v13.
     const csv = 'entry,at,order\n'
       + [
         'The player "Alice @ a" joined the game with a stack of 1000',
         'The player "Bob @ b" joined the game with a stack of 1000',
-        '-- starting hand #1 (id: v9a)',
+        '-- starting hand #1 (id: v13a)',
         'Player stacks: #1 "Alice @ a" (1000) | #2 "Bob @ b" (1000)',
         '"Alice @ a" is the dealer',
         '"Alice @ a" posts a small blind of 5',
@@ -90,7 +120,7 @@ describe('v9 migration', () => {
       handCount: 1,
       playerNames: ['Alice', 'Bob'],
       viewerName: 'Alice',
-      contentHash: 'v9hash',
+      contentHash: 'v13hash',
       schemaVersion: 8,
       stats: { players: {}, handCount: 1 },
       rawLog: csv,
@@ -100,14 +130,14 @@ describe('v9 migration', () => {
     expect(records[0].schemaVersion).toBe(8); // stored as v8
 
     // A fresh module instance is needed because initSessions() is memoised.
-    const sessions = await import('./sessions.js?v9');
+    const sessions = await import('./sessions.js?v13');
     await sessions.initSessions();
     const migrated = sessions.loadSessions().find(s => s.id === 'legacy-v8');
-    expect(migrated.schemaVersion).toBe(9);
+    expect(migrated.schemaVersion).toBe(13);
     const hand = migrated.stats.players.Alice.handsHistory[0];
     expect(hand.entry).toBe('raise');
     expect(hand.pos).toBe('BTN'); // heads-up, the dealer is the small blind
     expect(hand.investedBb).toBe(3);
-    expect(hand.netChipsThisHand).toBe(10); // collected 40, committed 30
+    expect(hand.net).toBe(10); // collected 40, committed 30
   });
 });

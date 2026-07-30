@@ -8,7 +8,7 @@ const card = (rank, suit) => ({ rank, suit });
 // Minimal v9-shaped hand-history entries.
 const hand = (over = {}) => ({
   num: 1, c1: card('A', 's'), c2: card('K', 's'), won: false, wasShown: false,
-  pos: 'BTN', entry: 'raise', investedBb: 3, sawFlop: true, netChipsThisHand: 0,
+  pos: 'BTN', entry: 'raise', investedBb: 3, sawFlop: true, net: 0,
   ...over,
 });
 
@@ -87,10 +87,10 @@ describe('filterRangeHands', () => {
 
 describe('aggregateRange + cellValue', () => {
   const hands = [
-    hand({ entry: 'raise', investedBb: 3, netChipsThisHand: 100 }),
-    hand({ entry: '3bet', investedBb: 9, netChipsThisHand: -40 }),
-    hand({ entry: 'limp', investedBb: 1, netChipsThisHand: -10 }),
-    hand({ c1: card('7', 'd'), c2: card('2', 'c'), entry: 'bb-check', investedBb: 1, netChipsThisHand: 5 }),
+    hand({ entry: 'raise', investedBb: 3, net: 100 }),
+    hand({ entry: '3bet', investedBb: 9, net: -40 }),
+    hand({ entry: 'limp', investedBb: 1, net: -10 }),
+    hand({ c1: card('7', 'd'), c2: card('2', 'c'), entry: 'bb-check', investedBb: 1, net: 5 }),
   ];
   const cells = aggregateRange(hands);
 

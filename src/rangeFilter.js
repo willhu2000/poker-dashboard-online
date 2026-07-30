@@ -1,6 +1,7 @@
-// Pure filtering + aggregation for the preflop range grid. Reads the v9 preflop
-// context fields on handsHistory entries (pos / entry / investedBb /
-// netChipsThisHand). No DOM, no React — unit tested in the Node environment.
+// Pure filtering + aggregation for the preflop range grid. Reads the v13 preflop
+// context fields on handsHistory entries (pos / entry / investedBb) plus the
+// per-hand `net` the analyser already derives from the action log.
+// No DOM, no React — unit tested in the Node environment.
 
 export const RANKS_DESC = ['A', 'K', 'Q', 'J', 'T', '9', '8', '7', '6', '5', '4', '3', '2'];
 
@@ -101,7 +102,7 @@ export function aggregateRange(hands) {
     c.count++;
     if (h.entry === 'raise' || h.entry === '3bet') c.raises++;
     if (h.investedBb != null) { c.investedSum += h.investedBb; c.investedN++; }
-    c.netSum += h.netChipsThisHand ?? 0;
+    c.netSum += h.net ?? 0;
   }
   return cells;
 }

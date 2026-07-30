@@ -56,11 +56,11 @@ describe('RangeGrid', () => {
   const card = (rank, suit) => ({ rank, suit });
   const hands = [
     { num: 1, c1: card('A', 's'), c2: card('A', 'h'), won: true, wasShown: true,
-      pos: 'BTN', entry: 'raise', investedBb: 3, sawFlop: true, netChipsThisHand: 120 },
+      pos: 'BTN', entry: 'raise', investedBb: 3, sawFlop: true, net: 120 },
     { num: 2, c1: card('7', 'd'), c2: card('2', 'c'), won: false, wasShown: false,
-      pos: 'BB', entry: 'bb-check', investedBb: 1, sawFlop: true, netChipsThisHand: -10 },
+      pos: 'BB', entry: 'bb-check', investedBb: 1, sawFlop: true, net: -10 },
     { num: 3, c1: card('K', 's'), c2: card('Q', 's'), won: false, wasShown: false,
-      pos: 'MP', entry: 'fold', investedBb: 0, sawFlop: false, netChipsThisHand: 0 },
+      pos: 'MP', entry: 'fold', investedBb: 0, sawFlop: false, net: 0 },
   ];
 
   it('renders all 169 cells and excludes preflop folds by default', () => {
