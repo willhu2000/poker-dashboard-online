@@ -3,6 +3,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import Leaderboard from './components/Leaderboard.jsx';
+import RangeGrid from './components/RangeGrid.jsx';
 
 afterEach(cleanup);
 
@@ -48,5 +49,48 @@ describe('Leaderboard', () => {
   it('renders the infinite aggression factor as ∞', () => {
     render(<Leaderboard players={[{ ...players[0], af: 99 }]} onSelect={() => {}} selected={null} />);
     expect(screen.getByText('∞')).toBeTruthy();
+  });
+});
+
+describe('RangeGrid', () => {
+  const card = (rank, suit) => ({ rank, suit });
+  const hands = [
+    { num: 1, c1: card('A', 's'), c2: card('A', 'h'), won: true, wasShown: true,
+      pos: 'BTN', entry: 'raise', investedBb: 3, sawFlop: true, netChipsThisHand: 120 },
+    { num: 2, c1: card('7', 'd'), c2: card('2', 'c'), won: false, wasShown: false,
+      pos: 'BB', entry: 'bb-check', investedBb: 1, sawFlop: true, netChipsThisHand: -10 },
+    { num: 3, c1: card('K', 's'), c2: card('Q', 's'), won: false, wasShown: false,
+      pos: 'MP', entry: 'fold', investedBb: 0, sawFlop: false, netChipsThisHand: 0 },
+  ];
+
+  it('renders all 169 cells and excludes preflop folds by default', () => {
+    const { container } = render(<RangeGrid handsHistory={hands} />);
+    expect(container.querySelectorAll('.range-cell')).toHaveLength(169);
+    expect(screen.getByText('2 of 3 hands')).toBeTruthy();
+  });
+
+  it('drops BB-check hands when that box is unticked', () => {
+    render(<RangeGrid handsHistory={hands} />);
+    fireEvent.click(screen.getByRole('button', { name: /BB check/ }));
+    expect(screen.getByText('1 of 3 hands')).toBeTruthy();
+  });
+
+  it('brings folds back when the Folded box is ticked', () => {
+    render(<RangeGrid handsHistory={hands} />);
+    fireEvent.click(screen.getByRole('button', { name: /Folded/ }));
+    expect(screen.getByText('3 of 3 hands')).toBeTruthy();
+  });
+
+  it('switches colour mode and updates the legend caption', () => {
+    render(<RangeGrid handsHistory={hands} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Net' }));
+    expect(screen.getByText('net chips')).toBeTruthy();
+  });
+
+  it('shows an empty state when nothing matches', () => {
+    render(<RangeGrid handsHistory={hands} />);
+    fireEvent.click(screen.getByRole('button', { name: /Raise$/ }));
+    fireEvent.click(screen.getByRole('button', { name: /BB check/ }));
+    expect(screen.getByText(/No hands match/)).toBeTruthy();
   });
 });
