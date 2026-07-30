@@ -19,6 +19,7 @@ test-results/
 CLAUDE.md
 CLAUDE.local.md
 .claude/
+.superpowers/
 
 # Editor directories and files
 .vscode/*
