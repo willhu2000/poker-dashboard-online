@@ -228,8 +228,6 @@ export function analyseLog(rows, viewerName = null) {
         bbCounts: {},
         // Head-to-head showdown record vs each opponent: { name: { w, l } }.
         vsOpponents: {},
-        // preflop range tracking (all observed hole cards)
-        rangeHands: [],
         // full hand history (all dealt hands, showdown or not)
         handsHistory: [],
         // detected bad beats (hands where this player lost with a strong hand)
@@ -360,7 +358,6 @@ export function analyseLog(rows, viewerName = null) {
         p.shownHands.push({ c1, c2, won, hand: hand.number });
         p.handCategories[cat] = (p.handCategories[cat] || 0) + 1;
         p.allHandsShown++;
-        p.rangeHands.push({ c1, c2 });
         if (cat.startsWith('Premium') || cat.startsWith('Strong Pair') || cat === 'Strong Ace (AQs/AJs)') {
           p.premiumHandsShown++;
         }
@@ -385,7 +382,6 @@ export function analyseLog(rows, viewerName = null) {
         if (!hand.shownCards[viewerName]) {
           p.allHandsShown++;
           p.handCategories[cat] = (p.handCategories[cat] || 0) + 1;
-          p.rangeHands.push({ c1, c2 });
           if (cat.startsWith('Premium') || cat.startsWith('Strong Pair')) {
             p.premiumHandsShown++;
           }

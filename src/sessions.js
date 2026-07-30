@@ -311,7 +311,6 @@ export function mergeSessions(sessions, playerConfig = null) {
           sawFlopHands: 0, wtsdHands: 0, wsdHands: 0,
           threeBetOpp: 0, threeBets: 0, cbetOpp: 0, cbets: 0,
           bbCounts: {}, vsOpponents: {},
-          rangeHands: [],
           handsHistory: [],
           badBeats: [],
           suckOuts: [],
@@ -337,7 +336,6 @@ export function mergeSessions(sessions, playerConfig = null) {
       // pre-v2 stats payloads (handled separately by the outdated-session banner).
       p.effectiveCashOut += (sp.effectiveCashOut != null ? sp.effectiveCashOut : sp.cashOut) || 0;
       p.shownHands    = p.shownHands.concat(sp.shownHands || []);
-      p.rangeHands    = p.rangeHands.concat(sp.rangeHands || []);
       // Tag hands with session metadata as we concat
       const taggedHistory = (sp.handsHistory || []).map(h => ({ ...h, sessionId, sessionDate }));
       const taggedBadBeats = (sp.badBeats || []).map(bb => ({ ...bb, sessionId, sessionDate }));
