@@ -66,19 +66,21 @@ describe('RangeGrid', () => {
   it('renders all 169 cells and excludes preflop folds by default', () => {
     const { container } = render(<RangeGrid handsHistory={hands} />);
     expect(container.querySelectorAll('.range-cell')).toHaveLength(169);
-    expect(screen.getByText('2 of 3 hands')).toBeTruthy();
+    expect(container.querySelector('.range-count').textContent).toContain('2 of 3 hands');
   });
 
+  // The count line also holds the Reset button once filters are dirty, so assert
+  // on the container's text rather than an exact text match.
   it('drops BB-check hands when that box is unticked', () => {
-    render(<RangeGrid handsHistory={hands} />);
+    const { container } = render(<RangeGrid handsHistory={hands} />);
     fireEvent.click(screen.getByRole('button', { name: /BB check/ }));
-    expect(screen.getByText('1 of 3 hands')).toBeTruthy();
+    expect(container.querySelector('.range-count').textContent).toContain('1 of 3 hands');
   });
 
   it('brings folds back when the Folded box is ticked', () => {
-    render(<RangeGrid handsHistory={hands} />);
+    const { container } = render(<RangeGrid handsHistory={hands} />);
     fireEvent.click(screen.getByRole('button', { name: /Folded/ }));
-    expect(screen.getByText('3 of 3 hands')).toBeTruthy();
+    expect(container.querySelector('.range-count').textContent).toContain('3 of 3 hands');
   });
 
   it('switches colour mode and updates the legend caption', () => {
