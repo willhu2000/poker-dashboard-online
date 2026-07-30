@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { analyseLog } from './stats.js';
-import { PREFLOP_CONTEXT_HAND, SITOUT_HAND, POSITIONS_HAND, SIDE_POT_HAND } from './testFixtures.js';
+import { PREFLOP_CONTEXT_HAND, SITOUT_HAND, POSITIONS_HAND, SIDE_POT_HAND, HEADSUP_HAND } from './testFixtures.js';
 
 // Pull one player's hand-history entry by hand number.
 const handOf = (players, name, num) =>
@@ -78,6 +78,22 @@ describe('handsHistory preflop context — edge cases', () => {
     expect(alice.entry).toBe('call-raise');
     expect(alice.investedBb).toBe(10);     // called 100 over a 10 bb
     expect(alice.pos).toBe('SB');
+  });
+});
+
+describe('positions — heads up', () => {
+  const { players } = analyseLog(HEADSUP_HAND);
+
+  it('labels the dealer BTN and the other player BB, never SB', () => {
+    expect(handOf(players, 'Alice', 1).pos).toBe('BTN'); // dealer = small blind
+    expect(handOf(players, 'Bob', 1).pos).toBe('BB');
+  });
+
+  it('keeps posStats consistent with those labels', () => {
+    expect(players.Alice.posStats.BTN.h).toBe(1);
+    expect(players.Alice.posStats.SB.h).toBe(0); // SB never applies two-handed
+    expect(players.Bob.posStats.BB.h).toBe(1);
+    expect(players.Bob.posStats.BTN.h).toBe(0);
   });
 });
 

@@ -47,7 +47,9 @@ function positionsFor(hand) {
     const offset = (i - dealerIdx + n) % n; // 0 = button, 1 = SB, 2 = BB, …
     let label;
     if (offset === 0) label = 'BTN';
-    else if (offset === 1) label = n === 2 ? 'BTN' : 'SB'; // heads-up: button is SB
+    // Heads-up the dealer IS the small blind, so the other seat is the big
+    // blind — two-handed hands only ever produce BTN and BB, never SB.
+    else if (offset === 1) label = n === 2 ? 'BB' : 'SB';
     else if (offset === 2) label = 'BB';
     else if (offset === n - 1) label = 'LP';               // cutoff
     else label = (offset - 3) < (n - 3) / 2 ? 'EP' : 'MP'; // split the middle

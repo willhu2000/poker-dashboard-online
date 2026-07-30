@@ -291,6 +291,33 @@ export const PREFLOP_CONTEXT_HAND = makeRows([
   '-- ending hand #2 --',
 ]);
 
+// Heads-up: the dealer posts the small blind, so the only positions that exist
+// are BTN (the dealer/SB) and BB. Nobody is ever labelled SB two-handed.
+export const HEADSUP_HAND = makeRows([
+  'The player "Alice @ a" joined the game with a stack of 1000',
+  'The player "Bob @ b" joined the game with a stack of 1000',
+  '-- starting hand #1 (id: hu1)',
+  'Player stacks: #1 "Alice @ a" (1000) | #2 "Bob @ b" (1000)',
+  '"Alice @ a" is the dealer',
+  '"Alice @ a" posts a small blind of 5',
+  '"Bob @ b" posts a big blind of 10',
+  '"Alice @ a" raises to 30',
+  '"Bob @ b" calls 30',
+  'Flop:  [2♠, 7♥, 9♦]',
+  '"Bob @ b" checks',
+  '"Alice @ a" checks',
+  'Turn:  [2♠, 7♥, 9♦, K♣]',
+  '"Bob @ b" checks',
+  '"Alice @ a" checks',
+  'River:  [2♠, 7♥, 9♦, K♣, 3♥]',
+  '"Bob @ b" checks',
+  '"Alice @ a" checks',
+  '"Alice @ a" shows a A♣, A♦.',
+  '"Bob @ b" shows a K♠, Q♦.',
+  '"Alice @ a" collected 60 from pot',
+  '-- ending hand #1 --',
+]);
+
 // A player who is dealt in (present in the stacks line) but never acts — sat out
 // or already all in. Their entry is 'unknown', not 'bb-check'. Seats Alice #1,
 // Bob #2, Zed #3 with Bob as dealer → Alice BB, Bob BTN, Zed SB.
