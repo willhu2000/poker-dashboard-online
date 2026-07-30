@@ -146,6 +146,23 @@ function preflopContextFor(hand, positions) {
   return ctx;
 }
 
+// Total chips each dealt player put in across every street. Amounts are street
+// totals (see COMMIT_ACTIONS), so take the max per street and sum the streets.
+function committedByPlayer(hand) {
+  const perStreet = {}; // name → { street: maxAmount }
+  for (const ev of hand.actionLog) {
+    if (ev.type !== 'action' || !COMMIT_ACTIONS.has(ev.action) || ev.amount == null) continue;
+    const streets = perStreet[ev.player] || (perStreet[ev.player] = {});
+    const s = ev.street || 'preflop';
+    streets[s] = Math.max(streets[s] || 0, ev.amount);
+  }
+  const out = {};
+  for (const [name, streets] of Object.entries(perStreet)) {
+    out[name] = Object.values(streets).reduce((a, b) => a + b, 0);
+  }
+  return out;
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Main analyser
 // ──────────────────────────────────────────────────────────────────────────────
@@ -233,6 +250,7 @@ export function analyseLog(rows, viewerName = null) {
     const dealtNames = Object.keys(hand.players);
     const positions = positionsFor(hand);
     const preflop = preflopContextFor(hand, positions);
+    const committed = committedByPlayer(hand);
     // Prepend a `players` meta entry (seats, starting stacks, positions, blinds)
     // so the hand replayer can draw the table. Consumers that walk the log for
     // actions ignore non-action entries.
@@ -518,6 +536,9 @@ export function analyseLog(rows, viewerName = null) {
         entry: preflop[name]?.entry ?? 'unknown',
         investedBb: preflop[name]?.investedBb ?? null,
         sawFlop: preflop[name]?.sawFlop ?? false,
+        // Chips this hand actually cost or made: take-home minus every street
+        // committed. Negative on a loss.
+        netChipsThisHand: (wonAmount ?? 0) - (committed[name] ?? 0),
         dealer: hand.dealer,
         sb: hand.sb,
         bb: hand.bb,
