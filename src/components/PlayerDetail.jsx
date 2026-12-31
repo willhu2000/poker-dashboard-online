@@ -1,1172 +1,412 @@
-import { useState } from 'react';
-import { bestHand } from '../handEval.js';
-import { classifyHand } from '../parser.js';
-import { chipsToDollars } from '../playerConfig.js';
-import { fmtDate, overtakenStreet } from '../format.js';
-import CoachingReport from './CoachingReport.jsx';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import CoachingReport, { CoachFocus } from './CoachingReport.jsx';
 import HandReplayer from './HandReplayer.jsx';
 import ChipTimeline from './ChipTimeline.jsx';
-import RangeGrid from './RangeGrid.jsx';
 import AdvancedStats from './AdvancedStats.jsx';
-import { CardBadge, BoardCards, ActionLog, SortTh, BigPotCard } from './cardUI.jsx';
-import {
-  RadarChart, Radar, PolarGrid, PolarAngleAxis, ResponsiveContainer,
-  PieChart, Pie, Cell, Tooltip, Legend,
-} from 'recharts';
-import { PLAYER_COLORS } from '../colors.js';
+import PlayerHands from './PlayerHands.jsx';
+import PlayerHighlights from './PlayerHighlights.jsx';
+import PlayerRange from './PlayerRange.jsx';
+import { Avatar, Icon, Tabs, TabPanel, Term } from './ui.jsx';
+import { chipsToDollars } from '../playerConfig.js';
+import { fmtAF, fmtChips, fmtDateLong, fmtDateShort, fmtDec, fmtNet, fmtPct, netClass, plural, spansYears } from '../format.js';
+import { HANDS_VIEW, chipsLost, distinctHands, handId, keyHands, plainCase, styleOf, takeHome } from '../playerHands.js';
 
-// ── Hand category label (classifyHand with a '—' placeholder) ─────────────────
-const categoryLabel = (c1, c2) => (c1 && c2 ? classifyHand(c1, c2) : '—');
+// The player view: one person's results and habits, inside a session (or
+// several merged). A result-first header, then five sections behind sticky
+// secondary tabs: Summary (id `overview`, with the preflop range grid as its
+// centrepiece), Coaching, Highlights, Hands and Stats. Only the open section is mounted; what
+// each one needs to remember across a switch (search, filters, selections)
+// lives here, and all of it starts fresh when the player changes.
+//
+//   player, isMerged, isViewer, handActionLogs, onRename, sessions, playerConfig
+//   sessionId        the open session's id when not merged (for the coach)
+//   section          active section id — controlled when given. 'range' is
+//                    accepted for old links: the range grid lives in Overview
+//   onSectionChange  (id) => void
 
-// ── Premium hand detection ────────────────────────────────────────────────────
-const RANK_VAL = { '2':2,'3':3,'4':4,'5':5,'6':6,'7':7,'8':8,'9':9,'10':10,'J':11,'Q':12,'K':13,'A':14 };
+const SECTION_IDS = ['overview', 'coaching', 'highlights', 'hands', 'stats'];
+const KNOWN_HELP = 'Hole cards are recorded for whoever downloaded the log, and for anyone else only when they showed their hand.';
 
-function isPremiumHand(c1, c2) {
-  if (!c1 || !c2) return false;
-  const r1 = RANK_VAL[c1.rank] || 0, r2 = RANK_VAL[c2.rank] || 0;
-  // AA, KK, QQ
-  if (r1 === r2 && r1 >= 12) return true;
-  // AKs
-  if (((r1 === 14 && r2 === 13) || (r1 === 13 && r2 === 14)) && c1.suit === c2.suit) return true;
-  return false;
-}
-
-function premiumLabel(c1, c2) {
-  if (!c1 || !c2) return '';
-  const r1 = RANK_VAL[c1.rank] || 0, r2 = RANK_VAL[c2.rank] || 0;
-  if (r1 === r2) return c1.rank + c1.rank;
-  return 'AKs';
-}
-
-// ── Hand strength for sort ────────────────────────────────────────────────────
-function handStrength(c1, c2) {
-  if (!c1 || !c2) return -1;
-  const r1 = RANK_VAL[c1.rank] || 0;
-  const r2 = RANK_VAL[c2.rank] || 0;
-  const hi = Math.max(r1, r2), lo = Math.min(r1, r2);
-  const suited = c1.suit === c2.suit && c1.suit !== '?';
-  if (r1 === r2) return 500 + hi * 10;          // pairs top
-  return hi * 15 + lo + (suited ? 1 : 0);       // hi card dominates, suited bonus
-}
-
-// ── Card query parser ─────────────────────────────────────────────────────────
-const _RMAP = {
-  'a':'A','ace':'A','aces':'A',
-  'k':'K','king':'K','kings':'K',
-  'q':'Q','queen':'Q','queens':'Q',
-  'j':'J','jack':'J','jacks':'J',
-  't':'10','ten':'10','tens':'10','10':'10',
-  '9':'9','nine':'9','nines':'9','8':'8','eight':'8','eights':'8',
-  '7':'7','seven':'7','sevens':'7','6':'6','six':'6','sixes':'6',
-  '5':'5','five':'5','fives':'5','4':'4','four':'4','fours':'4',
-  '3':'3','three':'3','threes':'3','2':'2','two':'2','twos':'2','deuce':'2','deuces':'2',
-};
-const _SMAP = { 's':'s','spade':'s','spades':'s','h':'h','heart':'h','hearts':'h','d':'d','diamond':'d','diamonds':'d','c':'c','club':'c','clubs':'c' };
-
-function parseCardQuery(input) {
-  const toks = input.toLowerCase().split(/[\s,]+/).filter(Boolean);
-  const cards = [];
-  let i = 0;
-  while (i < toks.length && cards.length < 2) {
-    const t = toks[i];
-    // compact rank+suit: "as","kd","10h"
-    const rs = t.match(/^(a|k|q|j|10|[2-9])(s|h|d|c)$/);
-    if (rs) { cards.push({ rank: _RMAP[rs[1]], suit: _SMAP[rs[2]] }); i++; continue; }
-    // pure rank word
-    if (_RMAP[t]) {
-      const rank = _RMAP[t];
-      if (i+1 < toks.length && _SMAP[toks[i+1]]) { cards.push({ rank, suit: _SMAP[toks[i+1]] }); i+=2; }
-      else { cards.push({ rank, suit: null }); i++; }
-      continue;
-    }
-    // doubled single-char: "aa","kk","99"
-    const dd = t.match(/^([akqjt2-9])\1$/);
-    if (dd && _RMAP[dd[1]]) { const r = _RMAP[dd[1]]; cards.push({ rank:r,suit:null },{ rank:r,suit:null }); i++; continue; }
-    // "1010"
-    if (t === '1010') { cards.push({ rank:'10',suit:null },{ rank:'10',suit:null }); i++; continue; }
-    // two-rank compact: "ak","qj","aks","10j"
-    const tr = t.match(/^(10|[akqjt2-9])(10|[akqjt2-9])[so]?$/);
-    if (tr && _RMAP[tr[1]] && _RMAP[tr[2]]) { cards.push({ rank:_RMAP[tr[1]],suit:null },{ rank:_RMAP[tr[2]],suit:null }); i++; continue; }
-    i++;
-  }
-  return cards;
-}
-
-function cardMatchesDesc(card, desc) {
-  if (!card || !desc) return false;
-  if (desc.rank && card.rank !== desc.rank) return false;
-  if (desc.suit && card.suit !== desc.suit) return false;
-  return true;
-}
-
-function handMatchesCardQuery(c1, c2, descs) {
-  if (!descs?.length) return true;
-  if (descs.length === 1) return cardMatchesDesc(c1, descs[0]) || cardMatchesDesc(c2, descs[0]);
-  const [d1, d2] = descs;
-  return (cardMatchesDesc(c1,d1)&&cardMatchesDesc(c2,d2)) || (cardMatchesDesc(c1,d2)&&cardMatchesDesc(c2,d1));
-}
-
-function computeHandStrength(h) {
-  const board = (h.board || []).filter(c => c && c.rank);
-  if (h.c1 && h.c2) {
-    if (board.length === 0) {
-      // Preflop: only pair or high card
-      return h.c1.rank === h.c2.rank ? { rank: 1, name: 'Pair' } : { rank: 0, name: 'High Card' };
-    }
-    return bestHand([h.c1, h.c2], board) ?? null;
-  }
-  // Unknown hole cards — evaluate board alone (needs ≥5 cards)
-  if (board.length >= 5) return bestHand([], board) ?? null;
-  return null;
-}
-
-function matchesSearch(h, query, col) {
-  if (!query) return true;
-  const q = query.toLowerCase().trim();
-  const chkHand = () => String(h.num).includes(q) || `#${h.num}`.includes(q);
-  const chkCards = () => {
-    const ds = parseCardQuery(query);
-    return ds.length > 0 ? handMatchesCardQuery(h.c1, h.c2, ds) : categoryLabel(h.c1,h.c2).toLowerCase().includes(q);
+export default function PlayerDetail({ section, onSectionChange, player, ...rest }) {
+  const [ownSection, setOwnSection] = useState('overview');
+  const wanted = section ?? ownSection;
+  const active = SECTION_IDS.includes(wanted) ? wanted : 'overview';
+  const setSection = (id) => {
+    if (section == null) setOwnSection(id);
+    onSectionChange?.(id);
   };
-  const chkType = () => categoryLabel(h.c1,h.c2).toLowerCase().includes(q);
-  const chkSess = () => fmtDate(h.sessionDate).toLowerCase().includes(q)||(h.sessionDate||'').includes(q);
-  const chkRes  = () => (h.isCooler?'cooler':h.isBadBeat?'bad beat':h.isSuckOut?'suck-out':h.won?'won win':h.wasShown?'lost loss':'fold folded').includes(q);
-  const chkPot      = () => String(h.potSize||0).includes(q);
-  const chkStrength = () => (computeHandStrength(h)?.name ?? '').toLowerCase().includes(q);
-  switch(col){
-    case 'hand': return chkHand();
-    case 'cards': return chkCards();
-    case 'type': return chkType();
-    case 'session': return chkSess();
-    case 'result': return chkRes();
-    case 'pot': return chkPot();
-    case 'strength': return chkStrength();
-    default: return chkHand()||chkCards()||chkType()||chkSess()||chkRes()||chkPot()||chkStrength();
-  }
+  // Keyed by name: search text, filters and open rows belong to one player.
+  return <PlayerBody key={player.name} player={player} section={active} setSection={setSection} {...rest} />;
 }
 
-// ── Radar info ────────────────────────────────────────────────────────────────
-const RADAR_AXES = [
-  { name: 'VPIP',       desc: 'How often you voluntarily put money in preflop (call or raise). Higher = looser hand selection.',                        scale: 'Direct %. 50% VPIP → 50 on chart.' },
-  { name: 'PFR',        desc: 'How often you raise preflop. A PFR close to your VPIP means you rarely limp in.',                                       scale: 'Direct %. 30% PFR → 30 on chart.' },
-  { name: 'Aggression', desc: 'Post-flop aggression factor: (Bets + Raises) ÷ Calls. Higher = more betting pressure, fewer passive calls.',            scale: 'AF × 20, capped at 100. An AF of 5 fills the axis.' },
-  { name: 'Win Rate',   desc: 'Percentage of all dealt hands where you collected the pot.',                                                             scale: 'Direct %. 40% win rate → 40 on chart.' },
-  { name: 'Tightness',  desc: 'Inverse of VPIP — how selectively you play hands. High score = tight range, low score = loose.',                        scale: '100 − VPIP. A 20% VPIP player scores 80.' },
-  { name: 'Luckiness',  desc: '% of your observed hands that were premium (AA/KK/QQ/JJ/AK). Measures how often you\'ve been dealt strong cards.',      scale: '% × 2, capped at 100. 50% premium rate fills the axis.' },
-];
-
-// ── Style tags ────────────────────────────────────────────────────────────────
-function styleTag(p) {
-  const tags = [];
-  if (p.vpip < 20) tags.push({ label: 'Tight', cls: 'tight' });
-  else if (p.vpip > 50) tags.push({ label: 'Loose', cls: 'loose' });
-  else tags.push({ label: 'Semi-Loose', cls: '' });
-  if (p.af > 2) tags.push({ label: 'Aggressive', cls: 'agg' });
-  else if (p.af < 1) tags.push({ label: 'Passive', cls: '' });
-  else tags.push({ label: 'Balanced', cls: '' });
-  return tags;
-}
-
-const PieTip = ({ active, payload }) => {
-  if (!active || !payload?.length) return null;
-  return (
-    <div className="custom-tooltip">
-      <div className="label">{payload[0]?.name}</div>
-      <div style={{ color: payload[0]?.payload?.fill || '#fff' }}>{payload[0]?.value} hands</div>
-    </div>
-  );
-};
-
-// ── Severity helpers ──────────────────────────────────────────────────────────
-const BB_SEVERITY  = ['', '', '💔', '💔', '💔💔', '💔💔', '💔💔💔', '💔💔💔', '💔💔💔💔'];
-const SO_SEVERITY  = ['', '', '🎲', '🎲', '🎲🎲', '🎲🎲', '🎲🎲🎲', '🎲🎲🎲', '🎲🎲🎲🎲'];
-const CL_SEVERITY  = ['', '', '', '⚔️', '⚔️', '⚔️⚔️', '⚔️⚔️', '⚔️⚔️⚔️', '⚔️⚔️⚔️', '⚔️⚔️⚔️⚔️'];
-
-const OMINOUS = [
-  'No bad beats on record. The poker gods smile upon you... for now.',
-  'Zero bad beats. Either you run perfect or the real pain is still coming.',
-  'Clean history. But variance always collects what it\'s owed.',
-  'No suffering documented. The river has a long memory.',
-  'Spotless record. In poker, there\'s no such thing as a free lunch.',
-];
-const SUCKOUT_NONE = [
-  'No suck-outs on record. Your wins have been earned honestly.',
-  'You haven\'t caught a lucky river yet. Pure skill, or just always ahead?',
-  'No outdraws found. Either you\'re always ahead, or always behind.',
-  'A clean conscience — you haven\'t stolen any pots from someone who deserved them.',
-];
-
-// Timing line for a bad beat: was the loser ever actually in front?
-function BeatTiming({ aheadOn }) {
-  if (!aheadOn) return null; // pre-v10 data
-  const lostOn = overtakenStreet(aheadOn);
-  return (
-    <div className="bb-board" style={{ fontSize: '0.75rem', color: 'var(--muted)' }}>
-      {aheadOn.length
-        ? <>📉 Ahead on the {aheadOn.join(' & ')}{lostOn ? ` — beaten on the ${lostOn}` : ''}</>
-        : <>⚖️ Never actually ahead after the flop — closer to a cooler than a bad beat</>}
-    </div>
-  );
-}
-
-// ── Simple View stats ─────────────────────────────────────────────────────────
-function SimpleStats({ player: p, netDollars, biggestWins, biggestSplits, biggestLosses, badBeats, suckOuts, coolers }) {
-  const chipsPerHand = p.handsDealt > 0 ? (p.netChips / p.handsDealt).toFixed(1) : 0;
-  const showdownWins = (p.handsHistory || []).filter(h => h.wasShown && h.won).length;
-  const showdownTotal = (p.handsHistory || []).filter(h => h.wasShown).length;
-  const showdownPct = showdownTotal > 0 ? Math.round(showdownWins / showdownTotal * 100) : 0;
-  const topWin = biggestWins[0];
-  const topSplit = biggestSplits[0];
-  const topLoss = biggestLosses[0];
-  const foldPct = p.preflopFoldPct;
-
-  return (
-    <div className="simple-stats">
-      <div className="detail-grid">
-        <div className="detail-stat"><div className="ds-label">Hands Dealt</div><div className="ds-value">{p.handsDealt}</div></div>
-        <div className="detail-stat"><div className="ds-label">Net Chips</div>
-          <div className="ds-value" style={{ color: p.netChips >= 0 ? 'var(--win)' : 'var(--lose)' }}>
-            {p.netChips >= 0 ? '+' : ''}{p.netChips}
-          </div>
-          {netDollars && <div style={{ color: 'var(--muted)', fontSize: '0.72rem', marginTop: 2 }}>{netDollars}</div>}
-        </div>
-        <div className="detail-stat"><div className="ds-label">Win Rate</div><div className="ds-value">{p.winRate}%</div></div>
-        <div className="detail-stat"><div className="ds-label">VPIP</div><div className="ds-value">{p.vpip}%</div></div>
-      </div>
-
-      <div className="simple-fun-stats">
-        <div className="fun-stat">
-          <span className="fun-icon">📊</span>
-          <span className="fun-label">Chips per Hand</span>
-          <span className="fun-value" style={{ color: chipsPerHand >= 0 ? 'var(--win)' : 'var(--lose)' }}>
-            {chipsPerHand >= 0 ? '+' : ''}{chipsPerHand}
-          </span>
-        </div>
-        <div className="fun-stat">
-          <span className="fun-icon">🎯</span>
-          <span className="fun-label">Showdown Win Rate</span>
-          <span className="fun-value">{showdownPct}% <span style={{ color: 'var(--muted)', fontSize: '0.72rem' }}>({showdownWins}/{showdownTotal})</span></span>
-        </div>
-        <div className="fun-stat">
-          <span className="fun-icon">🏆</span>
-          <span className="fun-label">Biggest Pot Won</span>
-          <span className="fun-value" style={{ color: 'var(--win)' }}>
-            {topWin ? (topWin.wonAmount ?? topWin.potSize).toLocaleString() : '—'}
-            {topWin?.myHandName && <span style={{ color: 'var(--muted)', fontSize: '0.72rem', marginLeft: 4 }}>({topWin.myHandName})</span>}
-          </span>
-        </div>
-        <div className="fun-stat">
-          <span className="fun-icon">🤝</span>
-          <span className="fun-label">Biggest Pot Split</span>
-          <span className="fun-value" style={{ color: 'var(--gold)' }}>
-            {topSplit ? (topSplit.wonAmount ?? topSplit.potSize).toLocaleString() : '—'}
-            {topSplit && <span style={{ color: 'var(--muted)', fontSize: '0.72rem', marginLeft: 4 }}>(of {topSplit.potSize.toLocaleString()})</span>}
-          </span>
-        </div>
-        <div className="fun-stat">
-          <span className="fun-icon">💸</span>
-          <span className="fun-label">Biggest Pot Lost</span>
-          <span className="fun-value" style={{ color: 'var(--lose)' }}>
-            {topLoss ? (-topLoss.net).toLocaleString() : '—'}
-            {topLoss?.myHandName && <span style={{ color: 'var(--muted)', fontSize: '0.72rem', marginLeft: 4 }}>({topLoss.myHandName})</span>}
-          </span>
-        </div>
-        <div className="fun-stat">
-          <span className="fun-icon">🃏</span>
-          <span className="fun-label">Fold Preflop</span>
-          <span className="fun-value">{foldPct}%</span>
-        </div>
-        <div className="fun-stat">
-          <span className="fun-icon">💔</span>
-          <span className="fun-label">Bad Beats</span>
-          <span className="fun-value">{badBeats.length}</span>
-        </div>
-        <div className="fun-stat">
-          <span className="fun-icon">🎲</span>
-          <span className="fun-label">Suck-Outs</span>
-          <span className="fun-value">{suckOuts.length}</span>
-        </div>
-        <div className="fun-stat">
-          <span className="fun-icon">⚔️</span>
-          <span className="fun-label">Coolers</span>
-          <span className="fun-value">{coolers.length}</span>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ── Main component ────────────────────────────────────────────────────────────
-export default function PlayerDetail({ player: p, isMerged = false, isViewer = false, handActionLogs = {}, onRename = null, sessions = [], playerConfig = null }) {
-  const [showRadarInfo, setShowRadarInfo] = useState(false);
-  const [selectedCategory, setSelectedCategory] = useState(null);
-  const [handFilter, setHandFilter] = useState('all');
-  const [expandedHand, setExpandedHand] = useState(null);
-  const [detailMode, setDetailMode] = useState(false);
-  const [sortCol, setSortCol] = useState('hand');
-  const [sortDir, setSortDir] = useState('desc');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchCol, setSearchCol] = useState('all');
-  // Which key-hand card (biggest pots / bad beats / suck-outs / coolers) is
-  // expanded to show its play-by-play. Keyed `${section}-${index}`.
-  const [expandedKeyHand, setExpandedKeyHand] = useState(null);
-  const toggleKeyHand = (key) => setExpandedKeyHand(prev => (prev === key ? null : key));
-  // Hand currently open in the replayer modal ({ log, hand }), or null.
+function PlayerBody({
+  player: p, section, setSection,
+  isMerged = false, isViewer = false, handActionLogs = {}, onRename = null,
+  sessions = [], playerConfig = null, sessionId = null,
+}) {
+  const [handsView, setHandsView] = useState(HANDS_VIEW);
+  const [rangeView, setRangeView] = useState({ grid: null, category: null, allCats: false, allRows: false });
+  const [hlView, setHlView] = useState({ kind: 'pots', expanded: null, all: {} });
+  const [timelineMode, setTimelineMode] = useState(null);
+  // Hand open in the replayer ({ log, hand, heroName, heroCards, context }), or null.
   const [replay, setReplay] = useState(null);
-  // Inline rename (only when an onRename handler is supplied).
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
-  function startRename() { setRenameValue(p.name); setRenaming(true); }
-  function commitRename() { onRename?.(renameValue); setRenaming(false); }
+  const renameBtn = useRef(null);
+  const barRef = useRef(null);
+  const panelRef = useRef(null);
+  const tabsId = useId();
 
-  // Look up the action log for a hand entry. New sessions store logs in the
-  // top-level handActionLogs map (keyed as `${sessionId}_${num}` when a sessionId
-  // is available, plain `num` for un-merged single-session data). Old sessions
-  // (pre-this-change) stored actionLog inline — fall back to that if present.
-  function getActionLog(entry) {
-    const key = entry.sessionId ? `${entry.sessionId}_${entry.num}` : entry.num;
-    return handActionLogs[key] ?? entry.actionLog ?? [];
-  }
+  const hh = useMemo(() => p.handsHistory || [], [p.handsHistory]);
+  const key = useMemo(() => keyHands(p), [p]);
+  const style = styleOf(p);
+  const netDollars = chipsToDollars(p.netChips, playerConfig);
+  const knownCount = hh.filter(h => h.c1 && h.c2).length;
+  const sessionCount = new Set(hh.map(h => h.sessionId ?? '_single')).size;
+  // Hands from more than one calendar year: every short date then shows its
+  // year, or "Jan 9" this year and "Jan 9" last year would read the same.
+  const showYear = useMemo(() => spansYears(hh.map(h => h.sessionDate)), [hh]);
 
-  // Open the hand replayer for a hand entry, marking this player as the hero so
-  // their hole cards are shown from the start.
+  // Action log for a hand. Merged data keys logs `${sessionId}_${num}`; a lone
+  // session by `num`; saves from before that kept the log on the hand itself.
+  const getLog = (entry) => {
+    const k = entry.sessionId ? `${entry.sessionId}_${entry.num}` : entry.num;
+    return handActionLogs[k] ?? entry.actionLog ?? [];
+  };
+
+  // Open the replayer with this player as the hero, so their cards are face up.
   const openReplay = (entry) => setReplay({
-    log: getActionLog(entry),
+    log: getLog(entry),
     hand: entry,
     heroName: p.name,
     heroCards: entry.c1 && entry.c2 ? [entry.c1, entry.c2] : null,
+    context: entry.sessionDate ? fmtDateLong(entry.sessionDate) : undefined,
   });
 
-  const tags = styleTag(p);
-  const netDollars = chipsToDollars(p.netChips, playerConfig);
+  // When the tabs are parked under the top bar, a new section starts at its top
+  // rather than wherever the last one was scrolled to.
+  const firstRender = useRef(true);
+  useEffect(() => {
+    if (firstRender.current) { firstRender.current = false; return; }
+    const panel = panelRef.current, bar = barRef.current;
+    if (!panel || !bar) return;
+    const gap = panel.getBoundingClientRect().top - bar.getBoundingClientRect().bottom;
+    if (gap < 0) window.scrollBy({ top: gap - 16, behavior: 'instant' });
+  }, [section]);
 
-  const radarData = [
-    { subject: 'VPIP',       value: Math.min(p.vpip, 100) },
-    { subject: 'PFR',        value: Math.min(p.pfr, 100) },
-    { subject: 'Aggression', value: Math.min(p.af * 20, 100) },
-    { subject: 'Win Rate',   value: Math.min(p.winRate, 100) },
-    { subject: 'Tightness',  value: p.tightness },
-    { subject: 'Luckiness',  value: Math.min(p.luckiness * 2, 100) },
+  // The compact avatar + name in the section bar says whose data this is once
+  // the header has scrolled away. Until the bar is actually parked under the top
+  // bar the header right above it says the same thing, so it stays folded.
+  const sentinelRef = useRef(null);
+  const [stuck, setStuck] = useState(false);
+  useEffect(() => {
+    const bar = barRef.current, sentinel = sentinelRef.current;
+    if (!bar || !sentinel || typeof IntersectionObserver === 'undefined') return undefined;
+    let io = null;
+    const watch = () => {
+      io?.disconnect();
+      const parkedAt = parseFloat(getComputedStyle(bar).top) || 0;
+      io = new IntersectionObserver(([entry]) => {
+        setStuck(!entry.isIntersecting && entry.boundingClientRect.top <= parkedAt + 1);
+      }, { rootMargin: `-${Math.ceil(parkedAt) + 1}px 0px 0px 0px` });
+      io.observe(sentinel);
+    };
+    watch();
+    // The top bar is shorter on phones, so the parking line moves with the width.
+    window.addEventListener('resize', watch);
+    return () => { io?.disconnect(); window.removeEventListener('resize', watch); };
+  }, []);
+
+  // A jump made from inside a section ("Show these hands", a highlights line,
+  // "Full report") unmounts the control that was used. Focus then goes to the
+  // tab of the section that opened, which also announces where the user is.
+  const focusTab = useRef(false);
+  useEffect(() => {
+    if (!focusTab.current) return;
+    focusTab.current = false;
+    barRef.current?.querySelector('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+  }, [section]);
+  const jump = (id) => { focusTab.current = id !== section; setSection(id); };
+  const openHands = (patch) => {
+    if (patch) setHandsView({ ...HANDS_VIEW, sortCol: handsView.sortCol, sortDir: handsView.sortDir, all: handsView.all, ...patch });
+    jump('hands');
+  };
+  const openHighlights = (kind) => {
+    setHlView(v => ({ ...v, kind, expanded: null }));
+    jump('highlights');
+  };
+
+  function startRename() { setRenameValue(p.name); setRenaming(true); }
+  function stopRename() { setRenaming(false); requestAnimationFrame(() => renameBtn.current?.focus()); }
+  function commitRename(e) { e.preventDefault(); onRename?.(renameValue); stopRename(); }
+
+  const tabs = [
+    // Labelled Summary: the session's own primary tab on the same screen is called Overview.
+    { id: 'overview', label: 'Summary' },
+    { id: 'coaching', label: 'Coaching' },
+    { id: 'highlights', label: 'Highlights' },
+    { id: 'hands', label: 'Hands', count: hh.length },
+    { id: 'stats', label: 'Stats' },
   ];
-
-  const catData = Object.entries(p.handCategories)
-    .map(([name, value]) => ({ name, value }))
-    .sort((a, b) => b.value - a.value);
-  // Category drill-down
-  const handsHistory = p.handsHistory || [];
-  const hasRange = handsHistory.some(h => h.c1 && h.c2);
-  const categoryHands = selectedCategory
-    ? handsHistory.filter(h => h.c1 && h.c2 && categoryLabel(h.c1, h.c2) === selectedCategory)
-    : [];
-
-  function toggleCategory(name) {
-    setSelectedCategory(prev => prev === name ? null : name);
-  }
-
-  // Bad beats, suck-outs & coolers
-  const badBeats = [...(p.badBeats || [])].sort((a, b) => b.myHandRank - a.myHandRank);
-  const suckOuts = [...(p.suckOuts || [])].sort((a, b) => b.oppHandRank - a.oppHandRank);
-  const coolers = [...(p.coolers || [])].sort((a, b) => {
-    const rA = Math.min(a.myHandRank, a.oppHandRank), rB = Math.min(b.myHandRank, b.oppHandRank);
-    return rB - rA || b.potSize - a.potSize;
-  });
-  const ominousMsg   = OMINOUS[   (p.name.charCodeAt(0) || 0) % OMINOUS.length];
-  const suckOutEmpty = SUCKOUT_NONE[(p.name.charCodeAt(0) || 0) % SUCKOUT_NONE.length];
-
-  // Derived key-hands (not stored — computed at render).
-  // Wins and splits both rank on take-home chips (`wonAmount`), not the total
-  // pot — a 600 pot scooped solo outranks a 1000 pot split for 500.
-  const takeHome = (h) => h.wonAmount ?? h.potSize;
-  const biggestWins = [...handsHistory]
-    .filter(h => h.won && !h.isSplit && takeHome(h) > 0)
-    .sort((a, b) => takeHome(b) - takeHome(a))
-    .slice(0, 5);
-  const biggestSplits = [...handsHistory]
-    .filter(h => h.won && h.isSplit && takeHome(h) > 0)
-    .sort((a, b) => takeHome(b) - takeHome(a))
-    .slice(0, 5);
-  // Losses rank on chips actually lost (`net`), not pot size — a mucked
-  // showdown or a big fold never gets a "shows" line, so requiring shown
-  // cards hid the largest losses entirely.
-  const biggestLosses = [...handsHistory]
-    .filter(h => !h.won && h.net < 0)
-    .sort((a, b) => a.net - b.net)
-    .slice(0, 5);
-  const premiumShowdowns = handsHistory
-    .filter(h => (h.wasShown || h.won) && isPremiumHand(h.c1, h.c2));
-  const premiumRecord = {};
-  for (const h of premiumShowdowns) {
-    const lbl = premiumLabel(h.c1, h.c2);
-    if (!premiumRecord[lbl]) premiumRecord[lbl] = { wins: 0, losses: 0 };
-    if (h.won) premiumRecord[lbl].wins++; else premiumRecord[lbl].losses++;
-  }
-
-  // Hand history filters
-  const FILTERS = [
-    { key: 'all',       label: 'All' },
-    { key: 'showdowns', label: 'Showdowns' },
-    { key: 'wins',      label: 'Wins' },
-    { key: 'splits',    label: 'Splits' },
-    { key: 'losses',    label: 'Losses' },
-    { key: 'badbeats',  label: 'Bad Beats' },
-    { key: 'suckouts',  label: 'Suck-Outs' },
-    { key: 'coolers',   label: 'Coolers' },
-  ];
-
-  function filterCount(key) {
-    if (key === 'all')       return handsHistory.length;
-    if (key === 'showdowns') return handsHistory.filter(h => h.wasShown).length;
-    if (key === 'wins')      return handsHistory.filter(h => h.won && !h.isSplit).length;
-    if (key === 'splits')    return handsHistory.filter(h => h.isSplit).length;
-    if (key === 'losses')    return handsHistory.filter(h => h.wasShown && !h.won).length;
-    if (key === 'badbeats')  return handsHistory.filter(h => h.isBadBeat).length;
-    if (key === 'suckouts')  return handsHistory.filter(h => h.isSuckOut).length;
-    if (key === 'coolers')   return handsHistory.filter(h => h.isCooler).length;
-    return 0;
-  }
-
-  // Sort handler
-  function handleSortClick(col) {
-    if (sortCol === col) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
-    else { setSortCol(col); setSortDir(col === 'hand' || col === 'strength' || col === 'pot' ? 'desc' : 'asc'); }
-  }
-
-  // Filtered + sorted hand list
-  const filteredHands = (() => {
-    let result = handsHistory.filter(h => {
-      if (handFilter === 'showdowns') return h.wasShown;
-      if (handFilter === 'wins')      return h.won && !h.isSplit;
-      if (handFilter === 'splits')    return h.isSplit;
-      if (handFilter === 'losses')    return h.wasShown && !h.won;
-      if (handFilter === 'badbeats')  return h.isBadBeat;
-      if (handFilter === 'suckouts')  return h.isSuckOut;
-      if (handFilter === 'coolers')   return h.isCooler;
-      return true;
-    });
-    if (searchQuery.trim()) result = result.filter(h => matchesSearch(h, searchQuery, searchCol));
-    result = [...result].sort((a, b) => {
-      let cmp = 0;
-      if (sortCol === 'hand')    cmp = ((a.sessionDate||'').localeCompare(b.sessionDate||'')) || a.num - b.num;
-      else if (sortCol === 'pot')     cmp = (a.potSize||0) - (b.potSize||0);
-      else if (sortCol === 'cards')   cmp = handStrength(a.c1, a.c2) - handStrength(b.c1, b.c2);
-      else if (sortCol === 'type')    cmp = categoryLabel(a.c1, a.c2).localeCompare(categoryLabel(b.c1, b.c2));
-      else if (sortCol === 'session') cmp = (a.sessionDate||'').localeCompare(b.sessionDate||'');
-      else if (sortCol === 'result') {
-        const rk = h => h.isCooler ? 6 : h.isBadBeat ? 5 : h.isSuckOut ? 4 : h.isSplit ? 3 : h.won ? 2 : h.wasShown ? 1 : 0;
-        cmp = rk(a) - rk(b);
-      }
-      else if (sortCol === 'strength') {
-        cmp = (computeHandStrength(a)?.rank ?? -1) - (computeHandStrength(b)?.rank ?? -1);
-      }
-      return sortDir === 'asc' ? cmp : -cmp;
-    });
-    return result;
-  })();
 
   return (
-    <div className="player-detail">
-      {/* Header row with name + detail mode toggle */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 6 }}>
-        {renaming ? (
-          <div className="pd-rename" style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 6 }}>
-            <input
-              className="pd-rename-input"
-              type="text"
-              value={renameValue}
-              onChange={e => setRenameValue(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') setRenaming(false); }}
-              autoFocus
-            />
-            <button className="pd-rename-btn active" onClick={commitRename} title="Save name">OK</button>
-            <button className="pd-rename-btn" onClick={() => setRenaming(false)} title="Cancel">✕</button>
-          </div>
-        ) : (
-          <h2 style={{ margin: 0, flex: 1, display: 'flex', alignItems: 'center', gap: 8 }}>
-            {p.name}
-            {onRename && (
-              <button className="pd-rename-pencil" onClick={startRename} title="Rename player" aria-label="Rename player">✎</button>
-            )}
-          </h2>
-        )}
-        <button
-          className={`detail-toggle-btn${detailMode ? ' active' : ''}`}
-          onClick={() => setDetailMode(d => !d)}
-        >
-          {detailMode ? 'Simple View' : 'Detailed Mode'}
-        </button>
-      </div>
-      <div className="subtitle">
-        {tags.map(t => (
-          <span key={t.label} className={`tag ${t.cls}`} style={{ marginRight: 6 }}>{t.label}</span>
-        ))}
-      </div>
-
-      {/* Stat grid */}
-      {detailMode ? (
-        <div className="detail-grid">
-          <div className="detail-stat"><div className="ds-label">Hands Dealt</div><div className="ds-value">{p.handsDealt}</div></div>
-          <div className="detail-stat"><div className="ds-label">Net Chips</div>
-            <div className="ds-value" style={{ color: p.netChips >= 0 ? 'var(--win)' : 'var(--lose)' }}>
-              {p.netChips >= 0 ? '+' : ''}{p.netChips}
-            </div>
-            {netDollars && <div style={{ color: 'var(--muted)', fontSize: '0.72rem', marginTop: 2 }}>{netDollars}</div>}
-          </div>
-          <div className="detail-stat"><div className="ds-label">VPIP</div><div className="ds-value">{p.vpip}%</div></div>
-          <div className="detail-stat"><div className="ds-label">PFR</div><div className="ds-value">{p.pfr}%</div></div>
-          <div className="detail-stat"><div className="ds-label">Preflop Fold</div><div className="ds-value">{p.preflopFoldPct}%</div></div>
-          <div className="detail-stat"><div className="ds-label">Agg Factor</div><div className="ds-value">{p.af === 99 ? '∞' : p.af}</div></div>
-          <div className="detail-stat"><div className="ds-label">Win Rate</div><div className="ds-value">{p.winRate}%</div></div>
-          <div className="detail-stat"><div className="ds-label">Hands Won</div><div className="ds-value">{p.handsWon}</div></div>
-          <div className="detail-stat"><div className="ds-label">Luckiness†</div><div className="ds-value">{p.luckiness}%</div></div>
-          <div className="detail-stat"><div className="ds-label">Buy-ins</div><div className="ds-value">{p.buyIns}</div></div>
-          <div className="detail-stat"><div className="ds-label">Cash Out</div><div className="ds-value">{p.cashOut}</div></div>
-          <div className="detail-stat"><div className="ds-label">Showdowns</div><div className="ds-value">{p.shownHands.length}</div></div>
-        </div>
-      ) : (
-        <SimpleStats player={p} netDollars={netDollars} biggestWins={biggestWins} biggestSplits={biggestSplits} biggestLosses={biggestLosses} badBeats={badBeats} suckOuts={suckOuts} coolers={coolers} />
-      )}
-
-      {/* Chip count over time — available for any player (stacks are recorded
-          for everyone in each `Player stacks:` snapshot). */}
-      <ChipTimeline handsHistory={handsHistory} isViewer={isViewer} />
-
-      {/* Charts */}
-      <div className="charts-grid" style={{ marginBottom: 0 }}>
-
-        {/* Radar */}
-        <div className="chart-card">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-            <h3 style={{ margin: 0 }}>Player Profile</h3>
-            <button className="radar-info-btn" onClick={() => setShowRadarInfo(s => !s)}>
-              ⓘ {showRadarInfo ? 'Hide' : 'How it\'s scored'}
-            </button>
-          </div>
-          <ResponsiveContainer width="100%" height={260}>
-            <RadarChart data={radarData} outerRadius={80} cy="55%">
-              <PolarGrid stroke="var(--border)" />
-              <PolarAngleAxis dataKey="subject" tick={{ fill: '#7c82a0', fontSize: 11 }} />
-              <Radar dataKey="value" stroke="#6c63ff" fill="#6c63ff" fillOpacity={0.3} />
-            </RadarChart>
-          </ResponsiveContainer>
-          {showRadarInfo && (
-            <div className="radar-info-panel">
-              {RADAR_AXES.map(a => (
-                <div key={a.name} className="radar-info-row">
-                  <div className="ri-name">{a.name}</div>
-                  <div className="ri-body">
-                    <div className="ri-desc">{a.desc}</div>
-                    <div className="ri-scale">{a.scale}</div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Hand categories — pie chart of shown/known hands */}
-        {catData.length > 0 && (
-          <div className="chart-card">
-            <h3 style={{ margin: '0 0 8px' }}>Hand Categories (shown/known)</h3>
-            <p style={{ color: 'var(--muted)', fontSize: '0.72rem', marginBottom: 6 }}>
-              Click a slice or legend item to see all hands in that category.
-            </p>
-            <ResponsiveContainer width="100%" height={300}>
-              <PieChart margin={{ top: 24, right: 0, bottom: 0, left: 0 }}>
-                <Pie
-                  data={catData}
-                  dataKey="value"
-                  nameKey="name"
-                  cx="50%"
-                  cy="45%"
-                  outerRadius={85}
-                  onClick={(d) => toggleCategory(d.name)}
-                  style={{ cursor: 'pointer' }}
-                >
-                  {catData.map((entry, i) => (
-                    <Cell
-                      key={i}
-                      fill={PLAYER_COLORS[i % PLAYER_COLORS.length]}
-                      opacity={selectedCategory && selectedCategory !== entry.name ? 0.35 : 1}
-                      stroke={selectedCategory === entry.name ? '#fff' : 'transparent'}
-                      strokeWidth={selectedCategory === entry.name ? 2 : 0}
-                    />
-                  ))}
-                </Pie>
-                <Tooltip content={<PieTip />} />
-                <Legend
-                  wrapperStyle={{ fontSize: 11, color: '#7c82a0', paddingTop: 14, cursor: 'pointer' }}
-                  onClick={(d) => toggleCategory(d.value)}
-                  formatter={(value) => (
-                    <span style={{ color: selectedCategory === value ? 'var(--text)' : 'var(--muted)', fontWeight: selectedCategory === value ? 700 : 400 }}>
-                      {value}
-                    </span>
-                  )}
-                />
-              </PieChart>
-            </ResponsiveContainer>
-          </div>
-        )}
-
-        {/* Preflop range grid — double-wide; renders its own card + heading. */}
-        {hasRange && <RangeGrid handsHistory={handsHistory} />}
-      </div>
-
-      {/* In simple mode, show a prompt to switch to detailed mode */}
-      {!detailMode && (
-        <div className="simple-mode-prompt" onClick={() => setDetailMode(true)}>
-          <span className="smp-icon">🔍</span>
-          <span className="smp-text">Open <strong>Detailed Mode</strong> for full hand history, key hands, coaching report, and more</span>
-          <span className="smp-arrow">→</span>
-        </div>
-      )}
-
-      {/* ── Coaching report (shown for every player; depth scales with how many
-           hole cards we know — full for the viewer, showdowns-only for others) ── */}
-      {detailMode && <CoachingReport player={p} isMerged={isMerged} isViewer={isViewer} handActionLogs={handActionLogs} sessions={sessions} playerConfig={playerConfig} />}
-
-      {/* ── Everything below is detailed mode only ─────────────────────────── */}
-      {detailMode && <>
-
-      {/* ── Advanced stats (positions, showdown funnel, 3bet/cbet, H2H) ───────── */}
-      <AdvancedStats player={p} isMerged={isMerged} getLog={getActionLog} onReplay={openReplay} />
-
-      {/* ── Category drill-down ───────────────────────────────────────────────── */}
-      {selectedCategory && (
-        <div className="category-drilldown">
-          <div className="cd-header">
-            <span className="cd-title">{selectedCategory}</span>
-            <span className="cd-count">{categoryHands.length} hand{categoryHands.length !== 1 ? 's' : ''}</span>
-            <button className="cd-close" onClick={() => setSelectedCategory(null)}>✕ Clear</button>
-          </div>
-          {categoryHands.length === 0 ? (
-            <p style={{ color: 'var(--muted)', padding: '12px 0', fontSize: '0.85rem' }}>No hand history available for this category.</p>
+    <div className="pd">
+      <header className="pd-head">
+        <Avatar name={p.name} size="lg" decorative />
+        <div className="pd-id">
+          {renaming ? (
+            <form className="pd-rename" onSubmit={commitRename}>
+              <label className="sr-only" htmlFor={`${tabsId}-rename`}>Player name</label>
+              <input
+                id={`${tabsId}-rename`}
+                className="input"
+                type="text"
+                value={renameValue}
+                onChange={e => setRenameValue(e.target.value)}
+                onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); stopRename(); } }}
+                autoFocus
+              />
+              <button type="submit" className="btn"><Icon name="check" />Save</button>
+              <button type="button" className="btn btn-ghost" onClick={stopRename}>Cancel</button>
+            </form>
           ) : (
-            <div style={{ overflowX: 'auto' }}>
-              <table className="hand-table">
-                <thead>
-                  <tr><th>Hand #</th>{isMerged && <th>Session</th>}<th>Cards</th><th>Result</th><th>Board</th><th>Pot</th></tr>
-                </thead>
-                <tbody>
-                  {[...categoryHands].reverse().map(h => (
-                    <tr key={h.sessionId ? `${h.sessionId}-${h.num}` : h.num} className={h.won ? 'won' : ''}>
-                      <td>#{h.num}</td>
-                      {isMerged && <td style={{ color: 'var(--muted)', fontSize: '0.82rem' }}>{fmtDate(h.sessionDate)}</td>}
-                      <td><CardBadge card={h.c1} /><CardBadge card={h.c2} /></td>
-                      <td>
-                        {h.isCooler
-                          ? <span className="result-badge cooler">⚔️ Cooler</span>
-                          : h.isBadBeat
-                            ? <span className="result-badge bad-beat">💔 Bad Beat</span>
-                            : h.isSuckOut
-                              ? <span className="result-badge suck-out">🎲 Suck-Out</span>
-                              : h.isSplit
-                                ? <span className="result-badge split">🤝 Split</span>
-                              : h.won
-                                ? <span className="result-badge win">✓ Won</span>
-                                : h.wasShown
-                                  ? <span className="result-badge loss">✗ Lost</span>
-                                  : <span className="result-badge fold">Folded</span>}
-                      </td>
-                      <td><BoardCards board={h.board} /></td>
-                      <td style={{ color: 'var(--muted)', fontSize: '0.82rem' }}>
-                        {h.potSize > 0 ? h.potSize.toLocaleString() : '—'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="pd-name-row">
+              <h2 className="pd-name">{p.name}</h2>
+              {isViewer && <span className="badge badge-accent">You</span>}
+              <span className="badge pd-style"><Term help={style.help} label={style.label}>{style.label}</Term></span>
+              {onRename && (
+                <button ref={renameBtn} type="button" className="btn btn-ghost btn-sm btn-icon" aria-label="Rename player" data-tip="Rename" onClick={startRename}>
+                  <Icon name="pencil" />
+                </button>
+              )}
             </div>
           )}
+          <div className="page-meta pd-meta">
+            <span>{plural(p.handsDealt, 'hand')}</span>
+            {(isMerged || sessionCount > 1) && <span>{plural(sessionCount, 'session')}</span>}
+            <span>
+              <Term help={KNOWN_HELP}>Cards known</Term>
+              <span className="num">{fmtChips(knownCount)} of {fmtChips(hh.length)}</span>
+            </span>
+          </div>
         </div>
-      )}
+        <div className="stat stat-lg pd-net">
+          <div className="stat-label"><Term k="netChips">Net chips</Term></div>
+          <div className={`stat-value num ${netClass(p.netChips)}`}>{fmtNet(p.netChips)}</div>
+          {netDollars && <div className="stat-sub num">{netDollars}</div>}
+        </div>
+      </header>
 
-      {/* ── Biggest Pots Won ────────────────────────────────────────────────── */}
-      {biggestWins.length > 0 && (
-        <>
-          <div className="section-title" style={{ fontSize: '0.9rem', marginTop: 20 }}>
-            💰 Biggest Pots Won
-            <span style={{ color: 'var(--muted)', fontWeight: 400, fontSize: '0.78rem', marginLeft: 8 }}>
-              — top {biggestWins.length} by chips won
-            </span>
-          </div>
-          <div className="big-pot-list">
-            {biggestWins.map((h, i) => {
-              const key = `win-${i}`;
-              return (
-                <BigPotCard
-                  key={key} kind="win" rank={i + 1} h={h} isMerged={isMerged}
-                  amountNode={<span className="bp-amount pos">Won {(h.wonAmount ?? h.potSize).toLocaleString()}</span>}
-                  expanded={expandedKeyHand === key} onToggle={() => toggleKeyHand(key)} log={getActionLog(h)} onReplay={() => openReplay(h)}
-                />
-              );
-            })}
-          </div>
-        </>
-      )}
-
-      {/* ── Biggest Pots Split ───────────────────────────────────────────────── */}
-      {biggestSplits.length > 0 && (
-        <>
-          <div className="section-title" style={{ fontSize: '0.9rem', marginTop: 16 }}>
-            🤝 Biggest Pots Split
-            <span style={{ color: 'var(--muted)', fontWeight: 400, fontSize: '0.78rem', marginLeft: 8 }}>
-              — top {biggestSplits.length} by chips taken home
-            </span>
-          </div>
-          <div className="big-pot-list">
-            {biggestSplits.map((h, i) => {
-              const key = `split-${i}`;
-              return (
-                <BigPotCard
-                  key={key} kind="split" rank={i + 1} h={h} isMerged={isMerged}
-                  amountNode={<span className="bp-amount split">Took {(h.wonAmount ?? h.potSize).toLocaleString()} <span style={{ color: 'var(--muted)', fontWeight: 400, fontSize: '0.74rem' }}>of {h.potSize.toLocaleString()}</span></span>}
-                  extraDetails={h.splitWith?.length > 0 && <span style={{ color: 'var(--muted)', fontSize: '0.72rem', marginLeft: 8 }}>split with {h.splitWith.join(', ')}</span>}
-                  expanded={expandedKeyHand === key} onToggle={() => toggleKeyHand(key)} log={getActionLog(h)} onReplay={() => openReplay(h)}
-                />
-              );
-            })}
-          </div>
-        </>
-      )}
-
-      {/* ── Biggest Pots Lost ────────────────────────────────────────────────── */}
-      {biggestLosses.length > 0 && (
-        <>
-          <div className="section-title" style={{ fontSize: '0.9rem', marginTop: 16 }}>
-            📉 Biggest Pots Lost
-            <span style={{ color: 'var(--muted)', fontWeight: 400, fontSize: '0.78rem', marginLeft: 8 }}>
-              — top {biggestLosses.length} by chips lost
-            </span>
-          </div>
-          <div className="big-pot-list">
-            {biggestLosses.map((h, i) => {
-              const key = `loss-${i}`;
-              return (
-                <BigPotCard
-                  key={key} kind="loss" rank={i + 1} h={h} isMerged={isMerged}
-                  amountNode={<span className="bp-amount neg">Lost {(-h.net).toLocaleString()} <span style={{ color: 'var(--muted)', fontWeight: 400, fontSize: '0.74rem' }}>pot {h.potSize.toLocaleString()}</span></span>}
-                  extraDetails={h.winnerHandName && <span style={{ color: 'var(--muted)', fontSize: '0.72rem', marginLeft: 4 }}>vs {h.winnerHandName}</span>}
-                  expanded={expandedKeyHand === key} onToggle={() => toggleKeyHand(key)} log={getActionLog(h)} onReplay={() => openReplay(h)}
-                />
-              );
-            })}
-          </div>
-        </>
-      )}
-
-      {/* ── Premium Showdowns ────────────────────────────────────────────────── */}
-      {premiumShowdowns.length > 0 && (
-        <>
-          <div className="section-title" style={{ fontSize: '0.9rem', marginTop: 16 }}>
-            👑 Premium Showdowns
-            <span style={{ color: 'var(--muted)', fontWeight: 400, fontSize: '0.78rem', marginLeft: 8 }}>
-              — AA/KK/QQ/AKs at showdown
-            </span>
-          </div>
-          <div className="premium-summary">
-            {Object.entries(premiumRecord).map(([lbl, rec]) => (
-              <span key={lbl} className="premium-tag">
-                {lbl}: <span className="pos">{rec.wins}W</span>–<span className="neg">{rec.losses}L</span>
-              </span>
-            ))}
-          </div>
-          <div className="big-pot-list">
-            {premiumShowdowns.map((h, i) => {
-              const key = `premium-${i}`;
-              return (
-                <BigPotCard
-                  key={key} kind={h.won ? 'win' : 'loss'} rank={null} h={h} isMerged={isMerged}
-                  amountNode={<span className={`bp-amount ${h.won ? 'pos' : 'neg'}`}>{h.won ? `Won ${(h.wonAmount ?? h.potSize).toLocaleString()}` : `Lost ${(h.net != null ? -h.net : h.potSize).toLocaleString()}`}</span>}
-                  expanded={expandedKeyHand === key} onToggle={() => toggleKeyHand(key)} log={getActionLog(h)} onReplay={() => openReplay(h)}
-                />
-              );
-            })}
-          </div>
-        </>
-      )}
-
-      {/* ── Suck-Outs ────────────────────────────────────────────────────────── */}
-      <div className="section-title" style={{ fontSize: '0.9rem', marginTop: 20 }}>
-        🎲 Suck-Outs
-        {suckOuts.length > 0 && (
-          <span style={{ color: 'var(--muted)', fontWeight: 400, fontSize: '0.78rem', marginLeft: 8 }}>
-            — hands where you came from behind to win, sorted by what you beat
-          </span>
-        )}
+      <div ref={sentinelRef} className="pd-bar-sentinel" aria-hidden="true" />
+      <div className={`sticky-bar pd-bar${stuck ? ' is-stuck' : ''}`} ref={barRef}>
+        <span className="player pd-bar-id" aria-hidden={!stuck}>
+          <Avatar name={p.name} size="sm" decorative />
+          <span className="player-name" title={p.name}>{p.name}</span>
+        </span>
+        <Tabs variant="secondary" id={tabsId} label={`Sections for ${p.name}`} tabs={tabs} value={section} onChange={setSection} />
       </div>
 
-      {suckOuts.length === 0 ? (
-        <div className="bad-beat-empty suck-out-empty">{suckOutEmpty}</div>
-      ) : (
-        <div className="bad-beat-list">
-          {suckOuts.map((so, i) => {
-            const key = `suckout-${i}`;
-            const expanded = expandedKeyHand === key;
-            const gotThereOn = overtakenStreet(so.behindOn);
-            return (
-            <div
-              key={key}
-              className={`bad-beat-card suck-out-card${expanded ? ' expanded' : ''}`}
-              onClick={() => toggleKeyHand(key)}
-              role="button" tabIndex={0}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleKeyHand(key); } }}
-            >
-              <div className="bb-header">
-                <span className="bb-num">Hand #{so.num}{isMerged && so.sessionDate && <span style={{ color: 'var(--muted)', fontSize: '0.72rem', marginLeft: 6 }}>({fmtDate(so.sessionDate)})</span>}</span>
-                <span className="bb-severity">{SO_SEVERITY[so.oppHandRank] || ''}</span>
-                <span className="bb-pot pos">Won {(so.wonAmount ?? so.potSize).toLocaleString()}</span>
-                <span className="bp-chevron">{expanded ? '▾' : '▸'}</span>
-              </div>
-              <div className="bb-body">
-                <div className="bb-side">
-                  <div className="bb-label">Your Hand</div>
-                  <div className="bb-cards"><CardBadge card={so.c1} /><CardBadge card={so.c2} /></div>
-                  <div className="bb-hand-name" style={{ color: 'var(--win)' }}>{so.myHandName}</div>
-                </div>
-                <div className="bb-vs" style={{ borderColor: 'rgba(0,212,170,0.3)', color: 'var(--accent2)' }}>BEAT</div>
-                <div className="bb-side">
-                  <div className="bb-label">{so.oppName}</div>
-                  <div className="bb-cards"><CardBadge card={so.oppC1} /><CardBadge card={so.oppC2} /></div>
-                  <div className="bb-hand-name" style={{ color: 'var(--muted)' }}>{so.oppHandName}</div>
-                </div>
-              </div>
-              {so.board?.length > 0 && (
-                <div className="bb-board">
-                  <span className="bb-board-label">Board: </span>
-                  <BoardCards board={so.board} />
-                </div>
-              )}
-              {so.behindOn?.length > 0 && (
-                <div className="bb-board" style={{ fontSize: '0.75rem', color: 'var(--muted)' }}>
-                  🎯 Behind on the {so.behindOn.join(' & ')}{gotThereOn ? ` — got there on the ${gotThereOn}` : ''}
-                </div>
-              )}
-              {expanded && (
-                <div style={{marginTop:10}} onClick={(e) => e.stopPropagation()}>
-                  <div style={{fontSize:'0.7rem',fontWeight:700,textTransform:'uppercase',color:'var(--muted)',marginBottom:4,display:'flex',alignItems:'center',gap:8}}>
-                    Play by Play
-                    {getActionLog(so).length > 0 && <button className="replay-btn" onClick={() => openReplay(so)}>▶ Replay</button>}
-                  </div>
-                  <ActionLog log={getActionLog(so)}/>
-                </div>
-              )}
-            </div>
-            );
-          })}
-        </div>
-      )}
+      <div ref={panelRef}>
+        <TabPanel tabs={tabsId} value={section} className="pd-section">
+          {section === 'overview' && (
+            <Overview
+              p={p} hh={hh} keyed={key} playStyle={style}
+              isMerged={isMerged} isViewer={isViewer} showYear={showYear}
+              timelineMode={timelineMode ?? (isMerged ? 'net' : 'stack')}
+              onTimelineMode={setTimelineMode}
+              range={{
+                player: p, isMerged, isViewer, showYear, view: rangeView, onViewChange: setRangeView,
+                onShowHands: (hands, label) => openHands({ scope: { label, ids: hands.map(handId) } }),
+              }}
+              coach={{ player: p, isMerged, isViewer, handActionLogs, sessions, playerConfig }}
+              onOpenCoaching={() => jump('coaching')}
+              onOpenHighlights={openHighlights}
+            />
+          )}
 
-      {/* ── Bad Beats ─────────────────────────────────────────────────────────── */}
-      <div className="section-title" style={{ fontSize: '0.9rem', marginTop: 16 }}>
-        💔 Bad Beats
-        {badBeats.length > 0 && (
-          <span style={{ color: 'var(--muted)', fontWeight: 400, fontSize: '0.78rem', marginLeft: 8 }}>
-            — showdown losses with Two Pair or better, sorted worst to least
-          </span>
-        )}
+          {section === 'coaching' && (
+            <CoachingReport
+              player={p}
+              isMerged={isMerged}
+              isViewer={isViewer}
+              handActionLogs={handActionLogs}
+              sessions={sessions}
+              playerConfig={playerConfig}
+              sessionId={sessionId}
+              onOpenHands={(query) => openHands(query ? { query: String(query) } : null)}
+            />
+          )}
+
+          {section === 'highlights' && (
+            <PlayerHighlights
+              player={p} hands={key} isMerged={isMerged} isViewer={isViewer} showYear={showYear}
+              view={hlView} onViewChange={setHlView}
+              getLog={getLog} onReplay={openReplay}
+            />
+          )}
+
+          {section === 'hands' && (
+            <PlayerHands
+              player={p} isMerged={isMerged} showYear={showYear}
+              view={handsView} onViewChange={setHandsView}
+              getLog={getLog} onReplay={openReplay}
+            />
+          )}
+
+          {section === 'stats' && (
+            <AdvancedStats player={p} isMerged={isMerged} showYear={showYear} getLog={getLog} onReplay={openReplay} playerConfig={playerConfig} />
+          )}
+        </TabPanel>
       </div>
 
-      {badBeats.length === 0 ? (
-        <div className="bad-beat-empty">{ominousMsg}</div>
-      ) : (
-        <div className="bad-beat-list">
-          {badBeats.map((bb, i) => {
-            const key = `badbeat-${i}`;
-            const expanded = expandedKeyHand === key;
-            return (
-            <div
-              key={key}
-              className={`bad-beat-card${expanded ? ' expanded' : ''}`}
-              onClick={() => toggleKeyHand(key)}
-              role="button" tabIndex={0}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleKeyHand(key); } }}
-            >
-              <div className="bb-header">
-                <span className="bb-num">Hand #{bb.num}{isMerged && bb.sessionDate && <span style={{ color: 'var(--muted)', fontSize: '0.72rem', marginLeft: 6 }}>({fmtDate(bb.sessionDate)})</span>}</span>
-                <span className="bb-severity">{BB_SEVERITY[bb.myHandRank] || ''}</span>
-                <span className="bb-pot neg">Lost {(bb.net != null ? -bb.net : bb.potSize).toLocaleString()}</span>
-                <span className="bp-chevron">{expanded ? '▾' : '▸'}</span>
-              </div>
-              <div className="bb-body">
-                <div className="bb-side">
-                  <div className="bb-label">Your Hand</div>
-                  <div className="bb-cards"><CardBadge card={bb.c1} /><CardBadge card={bb.c2} /></div>
-                  <div className="bb-hand-name">{bb.myHandName}</div>
-                </div>
-                <div className="bb-vs">BEAT BY</div>
-                <div className="bb-side">
-                  <div className="bb-label">{bb.oppName}</div>
-                  <div className="bb-cards"><CardBadge card={bb.oppC1} /><CardBadge card={bb.oppC2} /></div>
-                  <div className="bb-hand-name">{bb.oppHandName}</div>
-                </div>
-              </div>
-              {bb.board?.length > 0 && (
-                <div className="bb-board">
-                  <span className="bb-board-label">Board: </span>
-                  <BoardCards board={bb.board} />
-                </div>
-              )}
-              <BeatTiming aheadOn={bb.aheadOn} />
-              {expanded && (
-                <div style={{marginTop:10}} onClick={(e) => e.stopPropagation()}>
-                  <div style={{fontSize:'0.7rem',fontWeight:700,textTransform:'uppercase',color:'var(--muted)',marginBottom:4,display:'flex',alignItems:'center',gap:8}}>
-                    Play by Play
-                    {getActionLog(bb).length > 0 && <button className="replay-btn" onClick={() => openReplay(bb)}>▶ Replay</button>}
-                  </div>
-                  <ActionLog log={getActionLog(bb)}/>
-                </div>
-              )}
-            </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* ── Coolers ──────────────────────────────────────────────────────────── */}
-      <div className="section-title" style={{ fontSize: '0.9rem', marginTop: 16 }}>
-        ⚔️ Coolers
-        {coolers.length > 0 && (
-          <span style={{ color: 'var(--muted)', fontWeight: 400, fontSize: '0.78rem', marginLeft: 8 }}>
-            — both players had strong hands, sorted by combined strength
-          </span>
-        )}
-      </div>
-
-      {coolers.length === 0 ? (
-        <div className="bad-beat-empty" style={{ borderColor: 'rgba(108,99,255,0.15)' }}>No coolers detected. No unavoidable collisions yet.</div>
-      ) : (
-        <div className="bad-beat-list">
-          {coolers.map((c, i) => {
-            const key = `cooler-${i}`;
-            const expanded = expandedKeyHand === key;
-            return (
-            <div
-              key={key}
-              className={`bad-beat-card cooler-card${c.won ? ' won' : ' lost'}${expanded ? ' expanded' : ''}`}
-              onClick={() => toggleKeyHand(key)}
-              role="button" tabIndex={0}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleKeyHand(key); } }}
-            >
-              <div className="bb-header">
-                <span className="bb-num">Hand #{c.num}{isMerged && c.sessionDate && <span style={{ color: 'var(--muted)', fontSize: '0.72rem', marginLeft: 6 }}>({fmtDate(c.sessionDate)})</span>}</span>
-                <span className="bb-severity">{CL_SEVERITY[Math.min(c.myHandRank, c.oppHandRank)] || ''}</span>
-                <span className={`bb-pot ${c.won ? 'pos' : 'neg'}`}>
-                  {c.won ? `Won ${(c.wonAmount ?? c.potSize).toLocaleString()}` : `Lost ${(c.net != null ? -c.net : c.potSize).toLocaleString()}`}
-                </span>
-                <span className="bp-chevron">{expanded ? '▾' : '▸'}</span>
-              </div>
-              <div className="bb-body">
-                <div className="bb-side">
-                  <div className="bb-label">Your Hand</div>
-                  <div className="bb-cards"><CardBadge card={c.c1} /><CardBadge card={c.c2} /></div>
-                  <div className="bb-hand-name" style={{ color: c.won ? 'var(--win)' : 'var(--lose)' }}>{c.myHandName}</div>
-                </div>
-                <div className="bb-vs" style={{ borderColor: 'rgba(108,99,255,0.3)', color: 'var(--accent)' }}>
-                  {c.won ? 'BEAT' : 'LOST TO'}
-                </div>
-                <div className="bb-side">
-                  <div className="bb-label">{c.oppName}</div>
-                  <div className="bb-cards"><CardBadge card={c.oppC1} /><CardBadge card={c.oppC2} /></div>
-                  <div className="bb-hand-name" style={{ color: 'var(--muted)' }}>{c.oppHandName}</div>
-                </div>
-              </div>
-              {c.board?.length > 0 && (
-                <div className="bb-board">
-                  <span className="bb-board-label">Board: </span>
-                  <BoardCards board={c.board} />
-                </div>
-              )}
-              {expanded && (
-                <div style={{marginTop:10}} onClick={(e) => e.stopPropagation()}>
-                  <div style={{fontSize:'0.7rem',fontWeight:700,textTransform:'uppercase',color:'var(--muted)',marginBottom:4,display:'flex',alignItems:'center',gap:8}}>
-                    Play by Play
-                    {getActionLog(c).length > 0 && <button className="replay-btn" onClick={() => openReplay(c)}>▶ Replay</button>}
-                  </div>
-                  <ActionLog log={getActionLog(c)}/>
-                </div>
-              )}
-            </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* ── Hand History ──────────────────────────────────────────────────────── */}
-      <div className="section-title" style={{ fontSize: '0.9rem', marginTop: 16 }}>Hand History</div>
-
-      {/* Search bar */}
-      <div className="search-row">
-        <input
-          className="search-input"
-          type="text"
-          placeholder="Search hands…"
-          value={searchQuery}
-          onChange={e => setSearchQuery(e.target.value)}
+      {replay && (
+        <HandReplayer
+          log={replay.log} hand={replay.hand} heroName={replay.heroName} heroCards={replay.heroCards}
+          context={replay.context} onClose={() => setReplay(null)}
         />
-        <select className="search-col-select" value={searchCol} onChange={e => setSearchCol(e.target.value)}>
-          <option value="all">All columns</option>
-          <option value="hand">Hand #</option>
-          <option value="cards">Cards</option>
-          <option value="type">Type</option>
-          {isMerged && <option value="session">Session</option>}
-          <option value="result">Result</option>
-          <option value="pot">Pot</option>
-          <option value="strength">Hand Strength</option>
-        </select>
-      </div>
-
-      <div className="hand-filters">
-        {FILTERS.map(f => (
-          <button key={f.key} className={`filter-btn ${handFilter === f.key ? 'active' : ''}`}
-            onClick={() => setHandFilter(f.key)}>
-            {f.label} <span className="filter-count">({filterCount(f.key)})</span>
-          </button>
-        ))}
-      </div>
-
-      {handsHistory.length === 0 ? (
-        <p style={{ color: 'var(--muted)', textAlign: 'center', padding: '24px 0', fontSize: '0.85rem' }}>
-          No hand history available — re-upload the session to populate this section.
-        </p>
-      ) : (
-        <div style={{ overflowX: 'auto' }}>
-          <table className="hand-table">
-            <thead>
-              <tr>
-                <SortTh col="hand" sortCol={sortCol} sortDir={sortDir} onSort={handleSortClick}>Hand #</SortTh>
-                {isMerged && <SortTh col="session" sortCol={sortCol} sortDir={sortDir} onSort={handleSortClick}>Session</SortTh>}
-                <SortTh col="cards" sortCol={sortCol} sortDir={sortDir} onSort={handleSortClick}>Cards</SortTh>
-                <SortTh col="type" sortCol={sortCol} sortDir={sortDir} onSort={handleSortClick}>Type</SortTh>
-                <SortTh col="result" sortCol={sortCol} sortDir={sortDir} onSort={handleSortClick}>Result</SortTh>
-                <SortTh col="strength" sortCol={sortCol} sortDir={sortDir} onSort={handleSortClick}>Hand Strength</SortTh>
-                <SortTh col="pot" sortCol={sortCol} sortDir={sortDir} onSort={handleSortClick}>Pot</SortTh>
-                <th style={{ width: 24 }}></th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredHands.flatMap(h => {
-                const rowKey = h.sessionId ? `${h.sessionId}-${h.num}` : String(h.num);
-                const isExp = expandedHand === rowKey;
-                const hasCards = h.c1 && h.c2;
-                const rows = [
-                  <tr key={rowKey}
-                    className={`hand-row ${h.isCooler ? 'cooler-row' : h.isBadBeat ? 'bad-beat-row' : ''} ${h.isSuckOut && !h.isBadBeat && !h.isCooler ? 'suck-out-row' : ''} ${h.won && !h.isBadBeat && !h.isSuckOut && !h.isCooler ? 'won' : ''}`}
-                    onClick={() => setExpandedHand(isExp ? null : rowKey)}
-                    style={{ cursor: 'pointer' }}>
-                    <td>#{h.num}</td>
-                    {isMerged && <td style={{ color: 'var(--muted)', fontSize: '0.82rem' }}>{fmtDate(h.sessionDate)}</td>}
-                    <td>
-                      {hasCards
-                        ? <><CardBadge card={h.c1} /><CardBadge card={h.c2} /></>
-                        : <span className="mucked-cards">?? ??</span>}
-                    </td>
-                    <td style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
-                      {hasCards ? categoryLabel(h.c1, h.c2) : '—'}
-                    </td>
-                    <td>
-                      {h.isCooler
-                        ? <span className="result-badge cooler">⚔️ Cooler</span>
-                        : h.isBadBeat
-                          ? <span className="result-badge bad-beat">💔 Bad Beat</span>
-                          : h.isSuckOut
-                            ? <span className="result-badge suck-out">🎲 Suck-Out</span>
-                            : h.isSplit
-                              ? <span className="result-badge split">🤝 Split</span>
-                            : h.won
-                              ? <span className="result-badge win">✓ Won</span>
-                              : h.wasShown
-                                ? <span className="result-badge loss">✗ Lost</span>
-                                : <span className="result-badge fold">Folded</span>}
-                    </td>
-                    <td style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
-                      {computeHandStrength(h)?.name ?? '—'}
-                    </td>
-                    <td style={{ color: 'var(--muted)', fontSize: '0.82rem' }}>
-                      {h.potSize > 0 ? h.potSize.toLocaleString() : '—'}
-                    </td>
-                    <td style={{ color: 'var(--muted)', fontSize: '0.75rem' }}>{isExp ? '▲' : '▼'}</td>
-                  </tr>,
-                ];
-
-                if (isExp) {
-                  rows.push(
-                    <tr key={`${rowKey}-exp`} className="hand-expanded-row">
-                      <td colSpan={6 + (isMerged ? 1 : 0) + 1} style={{ padding: 0 }}>
-                        <div className="hand-detail-panel">
-                          {h.board?.length > 0 && (
-                            <div className="hd-row">
-                              <span className="hd-label">Board</span>
-                              <div className="hd-cards">
-                                <BoardCards board={h.board} />
-                              </div>
-                            </div>
-                          )}
-                          {h.opponents?.length > 0 && (
-                            <div className="hd-row">
-                              <span className="hd-label">Shown</span>
-                              <div className="hd-opponents">
-                                {h.opponents.map((opp, i) => (
-                                  <span key={i} className="hd-opp">
-                                    <span style={{ color: 'var(--muted)', marginRight: 4 }}>{opp.name}:</span>
-                                    {opp.c1 ? <CardBadge card={opp.c1} /> : <span className="mucked-cards" style={{ fontSize: '0.75rem' }}>??</span>}
-                                    {opp.c2 ? <CardBadge card={opp.c2} /> : <span className="mucked-cards" style={{ fontSize: '0.75rem' }}>??</span>}
-                                  </span>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-                          <div className="hd-row">
-                            <span className="hd-label">Result</span>
-                            <span className={h.isSplit ? 'split-text' : h.won ? 'pos' : 'neg'}>
-                              {h.isSplit
-                                ? <>Split pot{h.wonAmount != null ? <strong> +{h.wonAmount.toLocaleString()}</strong> : ''} chips{h.splitWith?.length > 0 && <span style={{ color: 'var(--muted)', marginLeft: 6 }}>with {h.splitWith.join(', ')}</span>}{h.myHandName && <span style={{ color: 'var(--muted)', marginLeft: 6 }}>({h.myHandName})</span>}</>
-                                : h.won
-                                ? <>Won{h.wonAmount != null ? <strong> +{h.wonAmount.toLocaleString()}</strong> : ''} chips{h.myHandName && <span style={{ color: 'var(--muted)', marginLeft: 6 }}>with {h.myHandName}</span>}</>
-                                : h.wasShown
-                                  ? <>Lost at showdown{h.winnerHandName && <span style={{ color: 'var(--muted)', marginLeft: 6 }}>to {h.winnerHandName}</span>}{h.myHandName && <span style={{ color: 'var(--muted)', marginLeft: 6 }}>(your hand: {h.myHandName})</span>}</>
-                                  : 'Folded'}
-                            </span>
-                          </div>
-                          {detailMode && (h.dealer || h.sb || h.bb) && (
-                            <div className="hd-row">
-                              <span className="hd-label">Roles</span>
-                              <span style={{fontSize:'0.8rem'}}>
-                                {h.dealer && <><>D: </><strong>{h.dealer}</strong>&nbsp;&nbsp;</>}
-                                {h.sb && <><>SB: </><strong>{h.sb}</strong>&nbsp;&nbsp;</>}
-                                {h.bb && <><>BB: </><strong>{h.bb}</strong></>}
-                              </span>
-                            </div>
-                          )}
-                          {detailMode && getActionLog(h).length > 0 && (
-                            <div className="hd-row" style={{flexDirection:'column',gap:4}}>
-                              <span className="hd-label" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                                Play by Play
-                                <button className="replay-btn" onClick={(e) => { e.stopPropagation(); openReplay(h); }}>▶ Replay</button>
-                              </span>
-                              <ActionLog log={getActionLog(h)}/>
-                            </div>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                }
-                return rows;
-              })}
-            </tbody>
-          </table>
-        </div>
       )}
+    </div>
+  );
+}
 
-      <p style={{ color: 'var(--muted)', fontSize: '0.75rem', marginTop: 16 }}>
-        † Luckiness = % of observed hands that were premium (AA/KK/QQ/JJ/AK).
-        VPIP/PFR/Fold% from preflop actions. AF = (Bets+Raises)/Calls post-flop.
-        Bad beats = showdown losses with Two Pair or better. Suck-outs = the inverse.
-      </p>
+// ── Overview ──────────────────────────────────────────────────────────────────
 
-      </>}
+function Stat({ label, value, sub, tone }) {
+  return (
+    <div className="stat">
+      <div className="stat-label">{label}</div>
+      <div className={`stat-value num${tone ? ` ${tone}` : ''}`}>{value}</div>
+      {sub && <div className="stat-sub">{sub}</div>}
+    </div>
+  );
+}
 
-      {replay && <HandReplayer log={replay.log} hand={replay.hand} heroName={replay.heroName} heroCards={replay.heroCards} onClose={() => setReplay(null)} />}
+// One line of the highlights summary; the whole row opens that list.
+function Moment({ icon, title, meta, value, tone, onOpen }) {
+  return (
+    <button type="button" className="list-row pd-moment" onClick={onOpen}>
+      <Icon name={icon} size="lg" />
+      <span className="list-main">
+        <span className="list-title">{title}</span>
+        {meta && <span className="list-meta">{meta}</span>}
+      </span>
+      <span className={`list-end num pd-moment-value${tone ? ` ${tone}` : ''}`}>{value}</span>
+      <Icon name="chevron-right" />
+    </button>
+  );
+}
+
+const handMeta = (h, isMerged, showYear) => (
+  <>
+    {h.myHandName && <span>{plainCase(h.myHandName)}</span>}
+    <span>Hand #{h.num}</span>
+    {isMerged && h.sessionDate && <span>{fmtDateShort(h.sessionDate, { year: showYear })}</span>}
+  </>
+);
+
+// "across 25 hands" when one hand counts more than once (a win against two players).
+const acrossHands = (entries) => {
+  const hands = distinctHands(entries);
+  return entries.length > 0 && hands !== entries.length ? <span>across {plural(hands, 'hand')}</span> : null;
+};
+
+function Overview({ p, hh, keyed, playStyle, isMerged, isViewer, showYear, timelineMode, onTimelineMode, range, coach, onOpenCoaching, onOpenHighlights }) {
+  const chipsPerHand = p.handsDealt > 0 ? +(p.netChips / p.handsDealt).toFixed(1) : null;
+  const showdownTotal = hh.filter(h => h.wasShown).length;
+  const showdownWins = hh.filter(h => h.wasShown && h.won).length;
+  const showdownPct = showdownTotal > 0 ? showdownWins / showdownTotal * 100 : null;
+  const { wins, losses, splits, badBeats, suckOuts, coolers, premium, premiumRecord } = keyed;
+  const topWin = wins[0], topLoss = losses[0], topSplit = splits[0];
+  const record = Object.entries(premiumRecord);
+
+  return (
+    <div className="pd-overview">
+      <div className="stat-row pd-stats">
+        <Stat
+          label={<Term k="winRate">Win rate</Term>}
+          value={fmtPct(p.winRate)}
+          sub={`${fmtChips(p.handsWon)} of ${plural(p.handsDealt, 'hand')}`}
+        />
+        <Stat label={<Term k="vpip">VPIP</Term>} value={fmtPct(p.vpip)} sub={playStyle.looseLabel} />
+        <Stat label={<Term k="pfr">PFR</Term>} value={fmtPct(p.pfr)} sub={`Folds ${fmtPct(p.preflopFoldPct)} preflop`} />
+        <Stat label={<Term k="af">Aggression</Term>} value={fmtAF(p.af)} sub={playStyle.aggLabel} />
+        <Stat
+          label={<Term help="Share of the showdowns this player reached that they won.">Showdowns won</Term>}
+          value={fmtPct(showdownPct)}
+          sub={showdownTotal > 0 ? `${fmtChips(showdownWins)} of ${fmtChips(showdownTotal)}` : 'No showdowns yet'}
+        />
+        <Stat
+          label={<Term help="Net chips divided by hands dealt.">Chips per hand</Term>}
+          value={fmtDec(chipsPerHand, 1, true)}
+          tone={netClass(chipsPerHand)}
+        />
+      </div>
+
+      <PlayerRange {...range} />
+
+      <ChipTimeline
+        handsHistory={hh}
+        isViewer={isViewer}
+        name={p.name}
+        mode={timelineMode}
+        onModeChange={onTimelineMode}
+      />
+
+      <div className="pd-pair">
+        <div className="pd-pair-col"><CoachFocus {...coach} onOpen={onOpenCoaching} /></div>
+        <section className="pd-pair-col pd-moments" aria-labelledby="pd-moments-title">
+          <div className="section-head">
+            <div>
+              <h3 className="section-heading" id="pd-moments-title">Highlights</h3>
+              <p className="section-sub">The hands worth retelling. Open a line to see them.</p>
+            </div>
+          </div>
+          <div className="list pd-moment-list">
+            <Moment
+              icon="trophy" title="Biggest pot won" tone={topWin ? 'pos' : 'even'}
+              value={topWin ? fmtChips(takeHome(topWin)) : '—'}
+              meta={topWin ? handMeta(topWin, isMerged, showYear) : <span>None yet</span>}
+              onOpen={() => onOpenHighlights('pots')}
+            />
+            <Moment
+              icon="trending-down" title="Biggest pot lost" tone={topLoss ? 'neg' : 'even'}
+              value={topLoss ? fmtChips(chipsLost(topLoss)) : '—'}
+              meta={topLoss ? handMeta(topLoss, isMerged, showYear) : <span>None yet</span>}
+              onOpen={() => onOpenHighlights('pots')}
+            />
+            {topSplit && (
+              <Moment
+                icon="chips" title="Biggest pot split"
+                value={fmtChips(takeHome(topSplit))}
+                meta={<><span>of {fmtChips(topSplit.potSize)}</span><span>Hand #{topSplit.num}</span>{isMerged && topSplit.sessionDate && <span>{fmtDateShort(topSplit.sessionDate, { year: showYear })}</span>}</>}
+                onOpen={() => onOpenHighlights('pots')}
+              />
+            )}
+            <Moment
+              icon="zap" title="Bad beats" value={fmtChips(badBeats.length)}
+              meta={<><span>Lost with two pair or better</span>{acrossHands(badBeats)}</>}
+              onOpen={() => onOpenHighlights('badbeats')}
+            />
+            <Moment
+              icon="dice" title="Suck-outs" value={fmtChips(suckOuts.length)}
+              meta={<><span>Won from behind</span>{acrossHands(suckOuts)}</>}
+              onOpen={() => onOpenHighlights('suckouts')}
+            />
+            <Moment
+              icon="snowflake" title="Coolers" value={fmtChips(coolers.length)}
+              meta={<><span>Strong hand against strong hand</span>{acrossHands(coolers)}</>}
+              onOpen={() => onOpenHighlights('coolers')}
+            />
+            <Moment
+              icon="crown" title="Premium showdowns" value={fmtChips(premium.length)}
+              meta={record.length > 0
+                ? record.map(([label, rec]) => <span key={label}>{label} {rec.wins}W–{rec.losses}L</span>)
+                : <span>AA, KK, QQ and suited AK</span>}
+              onOpen={() => onOpenHighlights('premium')}
+            />
+          </div>
+        </section>
+      </div>
     </div>
   );
 }

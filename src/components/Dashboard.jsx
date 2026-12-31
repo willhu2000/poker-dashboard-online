@@ -1,130 +1,221 @@
-import { useState, useRef, useCallback } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Leaderboard from './Leaderboard.jsx';
 import PlayerDetail from './PlayerDetail.jsx';
 import OverviewCharts from './OverviewCharts.jsx';
+import { Avatar, Icon, Menu, PageHeader, TabPanel, Tabs, Term } from './ui.jsx';
 import { resolveCanonicalFromDisplay, chipsToDollars } from '../playerConfig.js';
 import { playersToCsv, buildTextSummary, downloadFile, safeFileName } from '../exportSummary.js';
+import { fmtAF, fmtChips, fmtDateLong, fmtDateShort, fmtNet, fmtPct, netClass, parseLocalDate, plural } from '../format.js';
+import { notify } from '../notices.js';
 
-// Format a signed chip total: "+125" for wins, "-400" for losses, "0" for break-even.
-// Avoids the "+-400" bug from naively prepending "+".
-function formatNet(n) {
-  if (n > 0) return `+${n}`;
-  return `${n}`;
-}
+// The session view: one session, or several combined. Two primary tabs —
+// Overview answers "who won and how does everyone play", Players holds the
+// per-player deep dive (PlayerDetail, owned by the player surface).
 
-// Deterministic avatar color from the player name so the same player keeps the
-// same swatch across renders (and across different cards on the same page).
-const AVATAR_PALETTE = ['#6c63ff', '#00d4aa', '#ffd166', '#ff6b6b', '#a29bfe', '#74b9ff', '#fdcb6e', '#e17055'];
-function avatarColor(name) {
-  let h = 0;
-  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
-  return AVATAR_PALETTE[h % AVATAR_PALETTE.length];
-}
-function avatarInitials(name) {
-  const parts = name.trim().split(/\s+/);
-  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
-  return name.slice(0, 2).toUpperCase();
-}
-function HeroCard({ kind, label, player, valueText, sub }) {
-  if (!player) {
-    return (
-      <div className={`hero-card ${kind}`}>
-        <div className="hero-body">
-          <div className="hero-label">{label}</div>
-          <div className="hero-name">—</div>
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div className={`hero-card ${kind}`}>
-      <div className="hero-avatar" style={{ background: avatarColor(player.name) }}>
-        {avatarInitials(player.name)}
-      </div>
-      <div className="hero-body">
-        <div className="hero-label">{label}</div>
-        <div className="hero-name" title={player.name}>{player.name}</div>
-        <div className={`hero-value ${kind === 'win' ? 'pos' : 'neg'}`}>{valueText}</div>
-        {sub && <div className="hero-sub">{sub}</div>}
-      </div>
-    </div>
-  );
-}
-function MetaChip({ icon, label, value }) {
-  return (
-    <div className="meta-chip">
-      <div className="meta-chip-icon" aria-hidden>{icon}</div>
-      <div className="meta-chip-body">
-        <div className="meta-chip-label">{label}</div>
-        <div className="meta-chip-value" title={value}>{value}</div>
-      </div>
-    </div>
-  );
-}
-
-const GLOSSARY = [
-  { abbr: 'VPIP', full: 'Voluntarily Put $ In Pot', desc: '% of hands where a player called or raised preflop. Blinds excluded. High = loose range.' },
-  { abbr: 'PFR', full: 'Preflop Raise %', desc: '% of hands with a preflop raise. Always ≤ VPIP. High = aggressive preflop player.' },
-  { abbr: 'AF', full: 'Aggression Factor', desc: '(Bets + Raises) ÷ Calls post-flop. >2 = aggressive, 1–2 = balanced, <1 = passive.' },
-  { abbr: 'Win%', full: 'Win Rate', desc: '% of dealt hands where the player collected the pot.' },
-  { abbr: 'Fold%', full: 'Preflop Fold %', desc: '% of hands folded before seeing the flop.' },
-  { abbr: 'Luck†', full: 'Luckiness Proxy', desc: '% of observed hands that were premium (AA/KK/QQ/JJ/AK). Higher = ran hot.' },
-  { abbr: 'Tight', full: 'Tight (VPIP < 20%)', desc: 'Plays only strong hands, folds most hands preflop.' },
-  { abbr: 'Loose', full: 'Loose (VPIP > 50%)', desc: 'Plays the majority of dealt hands preflop.' },
-  { abbr: 'Semi', full: 'Semi-Loose (VPIP 20–50%)', desc: 'Plays a moderate range, in between tight and loose.' },
-  { abbr: 'Passive', full: 'Passive (AF < 1)', desc: 'Prefers calling over betting/raising. Check-call tendency.' },
-  { abbr: 'Agg', full: 'Aggressive (AF > 2)', desc: 'Frequently bets and raises, putting pressure on opponents.' },
-  { abbr: 'Net Chips', full: 'Net Profit/Loss', desc: 'Cash-out minus total buy-ins across all sessions loaded.' },
+const TAB_LIST = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'players', label: 'Players' },
 ];
 
-function GlossaryPanel() {
-  const [open, setOpen] = useState(false);
+const sessionDate = (s) => s.gameDate || s.uploadedAt || '';
+const newestFirst = (a, b) => sessionDate(b).localeCompare(sessionDate(a));
+
+// 1 → "1st", 2 → "2nd", 11 → "11th", 23 → "23rd".
+function ordinal(n) {
+  const teens = n % 100 >= 11 && n % 100 <= 13;
+  return `${n}${teens ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th'}`;
+}
+
+// "Jan 9 – Feb 27, 2026" for the sessions in view (one date when they share it).
+function dateSpan(sessions) {
+  const dates = sessions.map(s => parseLocalDate(sessionDate(s))).filter(Boolean).sort((a, b) => a - b);
+  if (!dates.length) return null;
+  const first = dates[0];
+  const last = dates[dates.length - 1];
+  if (first.getTime() === last.getTime()) return fmtDateLong(first);
+  if (first.getFullYear() === last.getFullYear()) return `${fmtDateShort(first)} – ${fmtDateShort(last)}, ${last.getFullYear()}`;
+  return `${fmtDateShort(first)}, ${first.getFullYear()} – ${fmtDateShort(last)}, ${last.getFullYear()}`;
+}
+
+// Which sessions a combined view includes: a small dialog of checkboxes. Ticks
+// are a draft until Apply, so the (expensive) merge runs once however many
+// boxes change; Escape or a press elsewhere drops the draft.
+function ScopePicker({ sessions, selectedIds, onApply }) {
+  const [draft, setDraft] = useState(selectedIds);
+  const ordered = [...sessions].sort(newestFirst);
+  const everything = draft.length === sessions.length;
+  const dirty = draft.length !== selectedIds.length || draft.some(id => !selectedIds.includes(id));
+  const toggle = (id, on) => setDraft(d => (on ? [...d, id] : d.filter(x => x !== id)));
+
   return (
-    <div className="glossary-panel">
-      <button className="glossary-toggle" onClick={() => setOpen(o => !o)}>
-        📖 Glossary — what do these terms mean? {open ? '▲' : '▼'}
-      </button>
-      {open && (
-        <div className="glossary-grid">
-          {GLOSSARY.map(g => (
-            <div key={g.abbr} className="glossary-item">
-              <div className="g-abbr">{g.abbr}</div>
-              <div className="g-full">{g.full}</div>
-              <div className="g-desc">{g.desc}</div>
+    <Menu
+      role="dialog"
+      triggerClassName="chip"
+      trigger={<><Icon name="layers" />{selectedIds.length} of {sessions.length} sessions<Icon name="chevron-down" className="ico-chev" /></>}
+      onOpenChange={(open) => { if (open) setDraft(selectedIds); }}
+    >
+      {({ close }) => (
+        <>
+          <fieldset className="scope-set">
+            <legend className="menu-label">Sessions included</legend>
+            <div className="scope-list">
+              {ordered.map(s => (
+                <label key={s.id} className="menu-item">
+                  <input
+                    type="checkbox"
+                    className="checkbox"
+                    checked={draft.includes(s.id)}
+                    onChange={(e) => toggle(s.id, e.target.checked)}
+                  />
+                  <span className="num">{parseLocalDate(s.gameDate) ? fmtDateLong(s.gameDate) : s.fileName}</span>
+                  <span className="scope-hands num">{plural(s.handCount, 'hand')}</span>
+                </label>
+              ))}
             </div>
-          ))}
-        </div>
+          </fieldset>
+          <div className="menu-sep" />
+          <div className="scope-foot">
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDraft(everything ? [] : sessions.map(s => s.id))}>
+              {everything ? 'None' : 'All'}
+            </button>
+            <span className="scope-hint" role="status">{draft.length === 0 ? 'Pick at least one' : ''}</span>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={draft.length === 0}
+              onClick={() => {
+                if (dirty) onApply(sessions.filter(s => draft.includes(s.id)).map(s => s.id));
+                close();
+              }}
+            >
+              Apply
+            </button>
+          </div>
+        </>
       )}
+    </Menu>
+  );
+}
+
+// A result tile about one person: who, their net, then how much and how loosely
+// they played ("450 hands, 61.6% VPIP", plus dollars when a chip rate is set).
+// The name opens the player.
+function PersonStat({ label, player, you = false, rank = null, playerConfig, onOpen }) {
+  const dollars = chipsToDollars(player.netChips, playerConfig);
+  return (
+    <div className="stat kpi-person">
+      <div className="stat-label">{label}</div>
+      <button type="button" className="kpi-who" onClick={() => onOpen(player.name)}>
+        <Avatar name={player.name} size="sm" decorative />
+        <span className="player-name" title={player.name}>{player.name}</span>
+        {you && <span className="badge badge-accent">You</span>}
+      </button>
+      <div className={`stat-value ${netClass(player.netChips)}`}>{fmtNet(player.netChips)}</div>
+      <div className="stat-sub">
+        {rank && <span>{rank}</span>}
+        <span className="num">{plural(player.handsDealt, 'hand')}</span>
+        <span className="num">{fmtPct(player.vpip)} <Term k="vpip">VPIP</Term></span>
+        {dollars && <span className="num">{dollars}</span>}
+      </div>
     </div>
   );
 }
 
-export default function Dashboard({ data, fileName, isMerged, sessionCount, selectedIds = [], allSessions = [], viewerNames = [], onBack, onViewMerged, onViewTrends, onUpdateSessions, onAddSession, playerConfig = null, onPlayerConfigChange, error }) {
+export default function Dashboard({
+  data, fileName, sessionFileName = null, isMerged, selectedIds = [], allSessions = [], viewerNames = [],
+  onBack, onUpdateSessions, playerConfig = null, onPlayerConfigChange,
+  tab: tabProp, player: playerProp, onNavigate,
+}) {
   const { players, handCount } = data;
   const playerList = Object.values(players).sort((a, b) => b.netChips - a.netChips);
-  const defaultPlayer = (viewerNames.length > 0 && playerList.find(p => viewerNames.includes(p.name)))?.name || playerList[0]?.name || null;
-  const [selectedPlayer, setSelectedPlayer] = useState(defaultPlayer);
-  const [showSelectorMenu, setShowSelectorMenu] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const addInputRef = useRef(null);
+  const viewer = playerList.find(p => viewerNames.includes(p.name)) || null;
+  const defaultPlayer = viewer?.name || playerList[0]?.name || null;
+
+  // Tab and player come from the shell (and live in the URL) when it passes
+  // onNavigate; rendered bare (the fixtures page) the view keeps them itself.
+  const controlled = typeof onNavigate === 'function';
+  const [localTab, setLocalTab] = useState('overview');
+  const [localPlayer, setLocalPlayer] = useState(null);
+  const tab = (controlled ? tabProp : localTab) === 'players' ? 'players' : 'overview';
+  const requested = controlled ? playerProp : localPlayer;
+  // The roster can change under us (sessions added, scope narrowed, a rename):
+  // a player who is no longer here falls back to the default.
+  const selectedName = requested && Object.hasOwn(players, requested) ? requested : defaultPlayer;
+  const selected = selectedName ? players[selectedName] : null;
+  // The player section is held here so it survives switching player and tab.
+  // Only the default is ours: PlayerDetail owns the list of section ids and
+  // falls back to its Overview for one it does not (or no longer) know.
+  const [section, setSection] = useState('overview');
+
+  const navigate = useCallback((next) => {
+    if (controlled) { onNavigate(next); return; }
+    if (next.tab) setLocalTab(next.tab);
+    if ('player' in next) setLocalPlayer(next.player);
+  }, [controlled, onNavigate]);
+
+  // Every player mention on Overview lands on Players with that person chosen,
+  // at the top of the page, with keyboard focus on their chip.
+  const switcherRef = useRef(null);
+  const arriving = useRef(false);
+  function openPlayer(name) {
+    arriving.current = true;
+    navigate({ tab: 'players', player: name });
+  }
+  useEffect(() => {
+    if (tab !== 'players') return;
+    const rail = switcherRef.current;
+    const chip = rail?.querySelector('[aria-pressed="true"]');
+    if (arriving.current) {
+      arriving.current = false;
+      window.scrollTo(0, 0);
+      chip?.focus({ preventScroll: true });
+    }
+    // Phones: the switcher is one scrolling rail — keep the chosen chip in it.
+    if (rail && chip && rail.scrollWidth > rail.clientWidth) {
+      const box = rail.getBoundingClientRect();
+      const c = chip.getBoundingClientRect();
+      if (c.left < box.left + 16) rail.scrollLeft -= box.left + 16 - c.left;
+      else if (c.right > box.right - 16) rail.scrollLeft += c.right - (box.right - 16);
+    }
+  }, [tab, selectedName]);
+
+  // …and fade its right edge while more players lie beyond it (the cue that it scrolls).
+  const playerCount = playerList.length;
+  useEffect(() => {
+    const rail = switcherRef.current;
+    if (tab !== 'players' || !rail) return undefined;
+    const mark = () => rail.classList.toggle('has-more', rail.scrollLeft + rail.clientWidth < rail.scrollWidth - 4);
+    mark();
+    rail.addEventListener('scroll', mark, { passive: true });
+    window.addEventListener('resize', mark);
+    return () => {
+      rail.removeEventListener('scroll', mark);
+      window.removeEventListener('resize', mark);
+    };
+  }, [tab, playerCount, selectedName]);
+
+  // Exports keep the names they always had: a session's stored file name, or
+  // the "N of M sessions merged" label — not the human date shown as the title.
+  const exportLabel = sessionFileName || fileName;
 
   function handleExportCsv() {
-    downloadFile(safeFileName(fileName, 'csv'), playersToCsv(playerList), 'text/csv');
+    const name = safeFileName(exportLabel, 'csv');
+    downloadFile(name, playersToCsv(playerList), 'text/csv');
+    notify({ tone: 'good', text: `Saved ${name}` });
   }
 
   async function handleCopySummary() {
-    const text = buildTextSummary(playerList, fileName, handCount);
+    const text = buildTextSummary(playerList, exportLabel, handCount);
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      notify({ tone: 'good', text: 'Summary copied to the clipboard' });
     } catch {
       // Clipboard blocked (e.g. insecure context) — fall back to a download.
-      downloadFile(safeFileName(fileName, 'txt'), text, 'text/plain');
+      const name = safeFileName(exportLabel, 'txt');
+      downloadFile(name, text, 'text/plain');
+      notify({ tone: 'info', text: `The clipboard is not available here, so the summary was saved as ${name}` });
     }
   }
-
-  const selected = players[selectedPlayer];
 
   // Rename a player from the deep-dive header. `displayName` is what the UI shows
   // (already alias/rename-resolved); map it back to the canonical name to set the
@@ -138,160 +229,168 @@ export default function Dashboard({ data, fileName, isMerged, sessionCount, sele
     else renames[canonical] = newName;
     onPlayerConfigChange({ ...(playerConfig || {}), renames });
     const resultName = (!newName || newName === canonical) ? canonical : newName;
-    if (selectedPlayer === displayName) setSelectedPlayer(resultName);
+    if (selectedName === displayName) navigate({ player: resultName });
   }
 
-  const handleSessionToggle = (sessionId, checked) => {
-    let newIds;
-    if (checked) {
-      newIds = [...selectedIds, sessionId];
-    } else {
-      newIds = selectedIds.filter(id => id !== sessionId);
-    }
-    if (newIds.length > 0) {
-      onUpdateSessions(newIds);
-    }
-  };
+  const session = isMerged ? null : allSessions.find(s => s.id === selectedIds[0]) || null;
+  const inView = isMerged ? allSessions.filter(s => selectedIds.includes(s.id)) : [];
+  const title = isMerged
+    ? 'All-time'
+    : (session && parseLocalDate(session.gameDate) ? fmtDateLong(session.gameDate) : fileName);
+  const span = dateSpan(inView);
+  const meta = isMerged && allSessions.length > 0 ? (
+    <>
+      <ScopePicker sessions={allSessions} selectedIds={selectedIds} onApply={(ids) => onUpdateSessions?.(ids)} />
+      {span && <span className="num">{span}</span>}
+    </>
+  ) : null;
 
-  const handleAddFile = useCallback((e) => {
-    if (e.target.files?.length) onAddSession(e.target.files);
-    e.target.value = '';
-  }, [onAddSession]);
+  const header = (
+    <PageHeader
+      title={title}
+      meta={meta}
+      back={!isMerged && onBack ? { label: 'Sessions', onClick: onBack } : undefined}
+      actions={(
+        <>
+          <button type="button" className="btn only-wide" onClick={handleCopySummary}><Icon name="copy" />Copy summary</button>
+          <button type="button" className="btn only-wide" onClick={handleExportCsv}><Icon name="download" />Export CSV</button>
+          <span className="only-narrow">
+            <Menu label="Share and export" trigger={<Icon name="more" />} triggerClassName="btn btn-icon" align="end">
+              <button type="button" className="menu-item" role="menuitem" onClick={handleCopySummary}><Icon name="copy" />Copy summary</button>
+              <button type="button" className="menu-item" role="menuitem" onClick={handleExportCsv}><Icon name="download" />Export CSV</button>
+            </Menu>
+          </span>
+        </>
+      )}
+      tabs={playerList.length > 0 && (
+        <Tabs
+          id="dash"
+          label="Session sections"
+          value={tab}
+          onChange={(id) => navigate({ tab: id })}
+          tabs={TAB_LIST.map(t => (t.id === 'players' ? { ...t, count: playerList.length } : t))}
+        />
+      )}
+    />
+  );
+
+  if (playerList.length === 0) {
+    return (
+      <div className="dash">
+        {header}
+        <div className="empty-state">
+          <Icon name="users" />
+          <div className="empty-title">Nobody was dealt in</div>
+          <div className="empty-body">This log has no completed hands yet, so there are no results to show.</div>
+        </div>
+      </div>
+    );
+  }
+
+  const top = playerList[0];
+  const last = playerList.length > 1 ? playerList[playerList.length - 1] : null;
+  // The two style superlatives, by the rules they always had: the highest AF of
+  // anyone, and the lowest VPIP among players with at least five hands.
+  const mostAgg = [...playerList].sort((a, b) => b.af - a.af)[0];
+  const tightest = playerList.filter(p => p.handsDealt >= 5).sort((a, b) => a.vpip - b.vpip)[0];
+  const viewerRank = viewer ? playerList.indexOf(viewer) + 1 : 0;
 
   return (
-    <>
-      <div className="dashboard-header">
-        <div>
-          <button className="btn btn-ghost" style={{ marginBottom: 8, fontSize: '0.82rem', padding: '6px 14px' }} onClick={onBack}>
-            ← Sessions
-          </button>
-          <h1>♠ Poker Dashboard</h1>
-          <div className="meta">
-            {fileName} · {handCount} hands · {playerList.length} players
-            {isMerged && <span className="tag" style={{ marginLeft: 10 }}>Merged</span>}
-          </div>
-        </div>
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', position: 'relative' }}>
-          {isMerged && (
-            <div style={{ position: 'relative' }}>
-              <button className="btn btn-ghost" style={{ fontSize: '0.85rem' }} onClick={() => setShowSelectorMenu(m => !m)}>
-                📋 Viewing {selectedIds.length} of {allSessions.length} ▼
-              </button>
-              {showSelectorMenu && (
-                <div className="session-selector-menu">
-                  {allSessions.map(s => (
-                    <label key={s.id} style={{ display: 'flex', alignItems: 'center', padding: '8px 12px', cursor: 'pointer', whiteSpace: 'nowrap' }}>
-                      <input type="checkbox" checked={selectedIds.includes(s.id)} onChange={(e) => handleSessionToggle(s.id, e.target.checked)} style={{ marginRight: 8, cursor: 'pointer' }} />
-                      <span style={{ fontSize: '0.85rem' }}>{s.fileName}</span>
-                    </label>
-                  ))}
+    <div className="dash">
+      {header}
+      <TabPanel tabs="dash" value={tab}>
+        {tab === 'overview' ? (
+          <>
+            <div className="kpi-row">
+              <PersonStat
+                label={top.netChips > 0 ? 'Biggest winner' : 'Top finisher'}
+                player={top}
+                you={viewer === top}
+                playerConfig={playerConfig}
+                onOpen={openPlayer}
+              />
+              {last && (
+                <PersonStat
+                  label={last.netChips < 0 ? 'Biggest loser' : 'Last place'}
+                  player={last}
+                  you={viewer === last}
+                  playerConfig={playerConfig}
+                  onOpen={openPlayer}
+                />
+              )}
+              {viewer && viewer !== top && viewer !== last && (
+                <PersonStat
+                  label="You"
+                  player={viewer}
+                  rank={`${ordinal(viewerRank)} of ${playerList.length}`}
+                  playerConfig={playerConfig}
+                  onOpen={openPlayer}
+                />
+              )}
+              <div className="stat">
+                <div className="stat-label">Hands</div>
+                <div className="stat-value">{fmtChips(handCount)}</div>
+                {isMerged && selectedIds.length > 0 && <div className="stat-sub">{plural(selectedIds.length, 'session')}</div>}
+              </div>
+              <div className="stat">
+                <div className="stat-label">Players</div>
+                <div className="stat-value">{fmtChips(playerList.length)}</div>
+              </div>
+            </div>
+            <Leaderboard
+              players={playerList}
+              onSelect={openPlayer}
+              selected={viewer?.name ?? null}
+              viewerNames={viewerNames}
+              playerConfig={playerConfig}
+              footer={(
+                <div className="lb-facts">
+                  <span>
+                    Most aggressive: <button type="button" className="lb-fact-who" onClick={() => openPlayer(mostAgg.name)}>{mostAgg.name}</button>, <span className="num"><Term k="af">AF</Term> {fmtAF(mostAgg.af)}</span>
+                  </span>
+                  {tightest && (
+                    <span>
+                      Tightest: <button type="button" className="lb-fact-who" onClick={() => openPlayer(tightest.name)}>{tightest.name}</button>, <span className="num">{fmtPct(tightest.vpip)} <Term k="vpip">VPIP</Term></span>
+                    </span>
+                  )}
                 </div>
               )}
-            </div>
-          )}
-          {!isMerged && sessionCount >= 2 && (
-            <button className="btn btn-primary" style={{ fontSize: '0.85rem' }} onClick={onViewMerged}>
-              ⚡ View All {sessionCount} Sessions
-            </button>
-          )}
-          {sessionCount >= 2 && onViewTrends && (
-            <button className="btn btn-ghost" style={{ fontSize: '0.85rem' }} onClick={onViewTrends}>
-              📈 Trends
-            </button>
-          )}
-          <button className="btn btn-ghost" style={{ fontSize: '0.85rem' }} onClick={() => addInputRef.current.click()}>
-            + Add Session
-          </button>
-          <input ref={addInputRef} type="file" accept=".csv" multiple style={{ display: 'none' }} onChange={handleAddFile} />
-          <button className="btn btn-ghost" style={{ fontSize: '0.85rem' }} onClick={handleExportCsv} title="Download per-player stats as CSV">
-            ⬇ Export CSV
-          </button>
-          <button className="btn btn-ghost" style={{ fontSize: '0.85rem' }} onClick={handleCopySummary} title="Copy a text leaderboard to the clipboard">
-            {copied ? '✓ Copied' : '📋 Copy Summary'}
-          </button>
-        </div>
-      </div>
-
-      {error && <p style={{ color: 'var(--red)', marginBottom: 12 }}>{error}</p>}
-
-      <GlossaryPanel />
-
-      {/* Overview — hero cards (top/bottom finishers) + meta chips */}
-      {(() => {
-        const top = playerList[0]; // sorted by netChips desc
-        const loser = playerList.length > 0 ? playerList[playerList.length - 1] : null;
-        const mostAgg = [...playerList].sort((a, b) => b.af - a.af)[0];
-        const tightest = [...playerList].filter(x => x.handsDealt >= 5).sort((a, b) => a.vpip - b.vpip)[0];
-        const topIsWinner = top && top.netChips > 0;
-        const heroSub = (p) => {
-          if (!p) return null;
-          const dollars = chipsToDollars(p.netChips, playerConfig);
-          return `${p.handsDealt} hands · ${p.vpip}% VPIP${dollars ? ` · ${dollars}` : ''}`;
-        };
-        return (
-          <>
-            <div className="hero-grid">
-              <HeroCard
-                kind={topIsWinner ? 'win' : 'lose'}
-                label={topIsWinner ? 'Biggest Winner' : 'Top Finisher'}
-                player={top}
-                valueText={top ? formatNet(top.netChips) : '—'}
-                sub={heroSub(top)}
-              />
-              <HeroCard
-                kind="lose"
-                label="Biggest Loser"
-                player={loser}
-                valueText={loser ? formatNet(loser.netChips) : '—'}
-                sub={heroSub(loser)}
-              />
-            </div>
-            <div className="meta-chip-row">
-              <MetaChip icon="🃏" label="Hands Played" value={handCount} />
-              <MetaChip icon="👥" label="Players" value={playerList.length} />
-              <MetaChip
-                icon="🔥"
-                label="Most Aggressive"
-                value={mostAgg ? `${mostAgg.name} · AF ${mostAgg.af}` : '—'}
-              />
-              <MetaChip
-                icon="🛡️"
-                label="Tightest Player"
-                value={tightest ? `${tightest.name} · ${tightest.vpip}% VPIP` : '—'}
-              />
-            </div>
+            />
+            <OverviewCharts players={playerList} viewerNames={viewerNames} onSelect={openPlayer} />
           </>
-        );
-      })()}
-
-      {/* Overview charts */}
-      <OverviewCharts players={playerList} />
-
-      <hr className="divider" />
-
-      {/* Player selector */}
-      <div className="section-title">Player Deep Dive</div>
-      <div className="player-tabs">
-        {playerList.map(p => (
-          <button
-            key={p.name}
-            className={`player-tab ${selectedPlayer === p.name ? 'active' : ''}`}
-            onClick={() => setSelectedPlayer(p.name)}
-          >
-            {p.name}
-          </button>
-        ))}
-      </div>
-
-      {selected && <PlayerDetail player={selected} isMerged={isMerged} isViewer={viewerNames.includes(selected.name)} handActionLogs={data.handActionLogs || {}} onRename={onPlayerConfigChange ? (newName) => renamePlayer(selected.name, newName) : null} sessions={isMerged ? allSessions.filter(s => selectedIds.includes(s.id)) : allSessions} playerConfig={playerConfig} />}
-
-      <hr className="divider" />
-
-      {/* Leaderboard */}
-      <div className="section-title">Leaderboard</div>
-      <div className="chart-card">
-        <Leaderboard players={playerList} onSelect={setSelectedPlayer} selected={selectedPlayer} />
-      </div>
-    </>
+        ) : (
+          <>
+            <div className="pswitch" role="group" aria-label="Choose a player" ref={switcherRef}>
+              {playerList.map(p => (
+                <button
+                  key={p.name}
+                  type="button"
+                  className="chip"
+                  aria-pressed={p.name === selectedName}
+                  onClick={() => navigate({ player: p.name })}
+                >
+                  <Avatar name={p.name} size="xs" decorative />
+                  {p.name}
+                </button>
+              ))}
+            </div>
+            {selected && (
+              <PlayerDetail
+                player={selected}
+                isMerged={isMerged}
+                isViewer={viewerNames.includes(selected.name)}
+                handActionLogs={data.handActionLogs || {}}
+                onRename={onPlayerConfigChange ? (newName) => renamePlayer(selected.name, newName) : null}
+                sessions={isMerged ? inView : allSessions}
+                playerConfig={playerConfig}
+                sessionId={isMerged ? null : selectedIds[0] ?? null}
+                section={section}
+                onSectionChange={setSection}
+              />
+            )}
+          </>
+        )}
+      </TabPanel>
+    </div>
   );
 }

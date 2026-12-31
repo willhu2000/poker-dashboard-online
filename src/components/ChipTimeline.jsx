@@ -2,7 +2,12 @@ import { useState } from 'react';
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ReferenceLine, ResponsiveContainer,
 } from 'recharts';
-import { fmtDate } from '../format.js';
+import { fmtChips, fmtCompact, fmtDateShort, fmtNet, plural, spansYears } from '../format.js';
+import {
+  ChartTooltip, chartColor, chartHeight, chartMargin, denseLineProps, gridProps,
+  lineTooltipProps, xAxisProps, yAxisProps, zeroLineProps,
+} from '../chartTheme.js';
+import { Segmented } from './ui.jsx';
 
 // Chronological ordering: session date, then session id (keeps two same-day
 // sessions from interleaving), then hand number.
@@ -19,6 +24,7 @@ function chrono(a, b) {
 //     per-hand `net` recorded by the analyser (v10+, rebuy-proof); for older
 //     data without it, falls back to stack deltas against a per-session
 //     baseline (which mid-session rebuys can distort).
+// Every point carries `sid` so the chart can mark where a session starts.
 function buildChipTimeline(handsHistory, mode) {
   if (mode === 'net') {
     const all = handsHistory.slice().sort(chrono);
@@ -26,7 +32,7 @@ function buildChipTimeline(handsHistory, mode) {
       let total = 0;
       return all.map((h, idx) => {
         total += h.net;
-        return { i: idx, value: total, kind: 'net', hand: h.num, sessionDate: h.sessionDate };
+        return { i: idx, value: total, kind: 'net', hand: h.num, sessionDate: h.sessionDate, sid: h.sessionId ?? '_single' };
       });
     }
   }
@@ -51,7 +57,7 @@ function buildChipTimeline(handsHistory, mode) {
         sessionNet = 0;
       }
       sessionNet = h.stack - baseline;
-      points.push({ i: i++, value: carried + sessionNet, kind: 'net', hand: h.num, sessionDate: h.sessionDate });
+      points.push({ i: i++, value: carried + sessionNet, kind: 'net', hand: h.num, sessionDate: h.sessionDate, sid });
       prevSession = sid;
     }
     return points;
@@ -63,66 +69,113 @@ function buildChipTimeline(handsHistory, mode) {
     const sid = h.sessionId ?? '_single';
     if (prevSession !== null && sid !== prevSession) {
       // Logged out of the previous session → drop to 0 before the next buy-in.
-      points.push({ i: i++, value: 0, reset: true, sessionDate: prevDate });
+      points.push({ i: i++, value: 0, reset: true, sessionDate: prevDate, sid: prevSession });
     }
-    points.push({ i: i++, value: h.stack, hand: h.num, sessionDate: h.sessionDate });
+    points.push({ i: i++, value: h.stack, hand: h.num, sessionDate: h.sessionDate, sid });
     prevSession = sid;
     prevDate = h.sessionDate;
   }
   return points;
 }
 
-const ChipTip = ({ active, payload }) => {
-  if (!active || !payload?.length) return null;
-  const d = payload[0].payload;
-  if (d.reset) return <div className="custom-tooltip"><div>Cashed out — stack reset to 0</div></div>;
-  const v = d.value;
-  const headline = d.kind === 'net'
-    ? `${v >= 0 ? '+' : ''}${v.toLocaleString()} net`
-    : `${v.toLocaleString()} chips`;
-  return (
-    <div className="custom-tooltip">
-      <div className="label" style={d.kind === 'net' ? { color: v >= 0 ? 'var(--win)' : 'var(--lose)' } : undefined}>{headline}</div>
-      <div style={{ color: 'var(--muted)', fontSize: '0.75rem' }}>
-        Hand #{d.hand}{d.sessionDate ? ` · ${fmtDate(d.sessionDate)}` : ''}
-      </div>
-    </div>
-  );
-};
+// Index of the first hand of every session, in order.
+function sessionStarts(points) {
+  const starts = [];
+  let prev = null;
+  for (const p of points) {
+    if (p.sid !== prev) starts.push(p);
+    prev = p.sid;
+  }
+  return starts;
+}
 
-export default function ChipTimeline({ handsHistory, isViewer = false }) {
-  const [mode, setMode] = useState('stack'); // 'stack' | 'net'
+const MODES = [
+  { value: 'net', label: 'Net profit' },
+  { value: 'stack', label: 'Stack' },
+];
+
+// `mode` / `onModeChange` make the switch controllable so the choice survives
+// the chart being unmounted; without them it keeps its own, starting at
+// `defaultMode`. `name` is the player, for the third-person caption.
+export default function ChipTimeline({ handsHistory, isViewer = false, name = null, mode: modeProp = null, onModeChange = null, defaultMode = 'stack' }) {
+  const [ownMode, setOwnMode] = useState(defaultMode);
+  const mode = modeProp || ownMode;
+  const setMode = (m) => { if (onModeChange) onModeChange(m); else setOwnMode(m); };
+
   const data = buildChipTimeline(handsHistory, mode);
-  if (data.length < 2) return null;
-  const sessionCount = new Set(
-    handsHistory.filter(h => h.stack != null).map(h => h.sessionId ?? '_single')
-  ).size;
+  const isNet = mode === 'net';
+  const whose = isViewer ? 'Your' : name ? `${name}’s` : 'Their';
+  const starts = sessionStarts(data);
+  const manySessions = starts.length > 1;
+  // Sessions from more than one calendar year: dates carry their year.
+  const dated = { year: spansYears(starts.map(s => s.sessionDate)) };
 
-  const who = isViewer ? 'your' : 'their';
-  const subtitle = mode === 'net'
-    ? `cumulative ${who} net profit (carries across sessions)`
-    : `${who} stack entering each hand${sessionCount > 1 ? ', resets to 0 between sessions' : ''}`;
+  const title = isNet ? 'Net profit over time' : 'Chip stack over time';
+  const sub = isNet
+    ? `${whose} running total of chips won and lost${manySessions ? ', carried across sessions' : ''}.`
+    : `${whose} stack going into each hand${manySessions ? '. It drops to 0 between sessions' : ''}.`;
+
+  // The chart's accessible name: what it is, and the shape of the line in words
+  // (the plot itself is a Tab stop that screen readers would otherwise read as
+  // a run of axis ticks).
+  const fmtValue = isNet ? fmtNet : fmtChips;
+  const played = data.filter(d => !d.reset);
+  const summary = played.length < 2 ? title : (
+    `${title}: starts at ${fmtValue(played[0].value)}, lowest ${fmtValue(Math.min(...played.map(d => d.value)))}, `
+    + `highest ${fmtValue(Math.max(...played.map(d => d.value)))}, ends at ${fmtValue(played[played.length - 1].value)} `
+    + `after ${plural(played.length, 'hand')}.`
+  );
+
+  const peak = data.reduce((m, d) => Math.max(m, Math.abs(d.value)), 0);
+  const fmtTick = peak >= 10000
+    ? (v) => fmtCompact(v, isNet)
+    : (v) => (isNet ? fmtNet(v) : fmtChips(v));
+
+  // Sessions are the natural x ticks; within one session, count hands instead.
+  const xTicks = manySessions
+    ? { ticks: starts.map(s => s.i), tickFormatter: (i) => fmtDateShort(data[i]?.sessionDate, dated), interval: 'preserveStartEnd' }
+    : { tickCount: 7, allowDecimals: false, tickFormatter: (i) => (data[i]?.hand != null ? `#${data[i].hand}` : '') };
 
   return (
-    <div className="chip-timeline">
-      <div className="section-title" style={{ fontSize: '0.9rem', marginTop: 16, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <span>📈 {mode === 'net' ? 'Net Profit Over Time' : 'Chip Count Over Time'}</span>
-        <span style={{ color: 'var(--muted)', fontWeight: 400, fontSize: '0.78rem' }}>— {subtitle}</span>
-        <span className="chip-mode-toggle" style={{ marginLeft: 'auto' }}>
-          <button className={mode === 'stack' ? 'active' : ''} onClick={() => setMode('stack')}>Stack</button>
-          <button className={mode === 'net' ? 'active' : ''} onClick={() => setMode('net')}>Net profit</button>
-        </span>
+    <div className="chart chip-timeline">
+      <div className="chart-head chip-timeline-head">
+        <div>
+          <h3 className="section-heading">{title}</h3>
+          <p className="section-sub">{sub}</p>
+        </div>
+        <Segmented label="Chart shows" options={MODES} value={mode} onChange={setMode} />
       </div>
-      <ResponsiveContainer width="100%" height={240}>
-        <LineChart data={data} margin={{ top: 8, right: 12, left: -8, bottom: 6 }}>
-          <CartesianGrid stroke="#2e3350" strokeDasharray="3 3" vertical={false} />
-          <XAxis dataKey="i" tick={false} axisLine={{ stroke: '#2e3350' }} height={6} />
-          <YAxis tick={{ fill: '#7c82a0', fontSize: 11 }} />
-          <Tooltip content={<ChipTip />} />
-          <ReferenceLine y={0} stroke="#3a3f5c" strokeDasharray="4 4" />
-          <Line type="linear" dataKey="value" stroke={mode === 'net' ? '#00d4aa' : '#6c63ff'} strokeWidth={2} dot={false} activeDot={{ r: 4 }} isAnimationActive={false} />
-        </LineChart>
-      </ResponsiveContainer>
+      {data.length < 2 ? (
+        <p className="empty-inline">Not enough hands yet to draw a line.</p>
+      ) : (
+        <ResponsiveContainer width="100%" height={chartHeight.md}>
+          <LineChart data={data} margin={chartMargin} title={summary}>
+            <CartesianGrid {...gridProps} />
+            <XAxis dataKey="i" type="number" domain={[0, data.length - 1]} {...xAxisProps} {...xTicks} />
+            <YAxis {...yAxisProps} tickFormatter={fmtTick} />
+            {manySessions && starts.slice(1).map(s => (
+              <ReferenceLine key={s.i} x={s.i} stroke={chartColor.grid} />
+            ))}
+            <ReferenceLine {...zeroLineProps} />
+            <Tooltip
+              {...lineTooltipProps}
+              content={(
+                <ChartTooltip
+                  formatLabel={(_, payload) => {
+                    const d = payload[0]?.payload;
+                    if (!d) return '';
+                    const date = d.sessionDate ? fmtDateShort(d.sessionDate, dated) : '';
+                    if (d.reset) return `${date} — cashed out`;
+                    return date ? `Hand #${d.hand}, ${date}` : `Hand #${d.hand}`;
+                  }}
+                  formatValue={(v) => (isNet ? fmtNet(v) : `${fmtChips(v)} chips`)}
+                />
+              )}
+            />
+            <Line dataKey="value" name={isNet ? 'Net profit' : 'Stack'} {...denseLineProps()} activeDot={{ r: 4, fill: chartColor.series[0], stroke: chartColor.surface, strokeWidth: 2 }} />
+          </LineChart>
+        </ResponsiveContainer>
+      )}
     </div>
   );
 }
