@@ -1,7 +1,11 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useCallback, useId, useRef } from 'react';
 import { classifyHand } from '../parser.js';
 import { bestHand } from '../handEval.js';
 import { resolveAlias, resolveDisplayName } from '../playerConfig.js';
+import { fmtChips, fmtNet, netClass, fmtPct, fmtAF, fmtDateLong, fmtDateShort, plural, spansYears } from '../format.js';
+import { plainHandNames } from '../handLog.js';
+import { Icon, Term, TabPanel } from './ui.jsx';
+import { BigPotCard } from './cardUI.jsx';
 import HandReplayer from './HandReplayer.jsx';
 
 // Coaching report rendered for every player in the Deep Dive. Findings
@@ -459,7 +463,7 @@ function buildSessionNarratives(sessionStats) {
   if (enough && last.netChips != null && last.netChips < -400) {
     narratives.push({
       kind: 'alert', metric: 'Result',
-      title: `Losing session: ${last.netChips.toLocaleString()} chips`,
+      title: `Losing session: ${fmtNet(last.netChips)} chips`,
       body: `Losing sessions happen to everyone — the key question is why. Bad beats and coolers are variance; calling down too light, playing too many hands, or missing value are decisions. Look at your key hands to separate the two before drawing conclusions.`,
       focus: 'After a big loss, review the 2-3 biggest pots you lost. Were they unavoidable, or were there earlier decision points you can improve?',
     });
@@ -477,7 +481,7 @@ function buildNextSessionFocus(findings, positionalFindings, sessionNarratives) 
   for (const n of sessionNarratives) {
     if (items.length >= 3) break;
     if (n.kind === 'alert' && n.focus) {
-      items.push({ badge: n.metric, title: n.title, action: n.focus });
+      items.push({ badge: n.metric, title: n.title, action: n.focus, from: 'session', source: n });
     }
   }
 
@@ -487,111 +491,10 @@ function buildNextSessionFocus(findings, positionalFindings, sessionNarratives) 
     if (items.length >= 3) break;
     // Use the first sentence of the body as the action
     const action = leak.body.split('. ')[0].trim() + '.';
-    items.push({ badge: 'Overall', title: leak.title, action });
+    items.push({ badge: 'Overall', title: leak.title, action, from: 'overall', source: leak });
   }
 
   return items.slice(0, 3);
-}
-
-// ─── Sub-components ──────────────────────────────────────────────────────────
-
-function fmtDate(iso) {
-  if (!iso) return '—';
-  const parts = iso.split('-');
-  return parts.length >= 3 ? `${parts[1]}/${parts[2]}` : iso;
-}
-
-function SessionBreakdown({ sessionStats }) {
-  if (!sessionStats || sessionStats.length < 2) return null;
-  const fmtNet = (n) => n == null ? '—' : `${n >= 0 ? '+' : ''}${n.toLocaleString()}`;
-  const netColor = (n) => n == null ? 'var(--muted)' : n >= 0 ? 'var(--win)' : 'var(--lose)';
-
-  return (
-    <div className="cr-session-breakdown">
-      <h4 className="cr-col-title">📅 Session by Session</h4>
-      <p className="cr-empty" style={{ marginBottom: 10 }}>
-        Your stats per session — spot trends and inconsistencies across dates.
-      </p>
-      <div style={{ overflowX: 'auto' }}>
-        <table className="cr-session-table">
-          <thead>
-            <tr>
-              <th>Session</th>
-              <th>Hands</th>
-              <th>VPIP</th>
-              <th>PFR</th>
-              <th>AF</th>
-              <th>3-Bet</th>
-              <th>C-Bet</th>
-              <th>WTSD</th>
-              <th>Net</th>
-            </tr>
-          </thead>
-          <tbody>
-            {sessionStats.map((s, i) => {
-              const isLast = i === sessionStats.length - 1;
-              return (
-                <tr key={s.id || i} className={isLast ? 'cr-session-last' : ''}>
-                  <td className="cr-session-name">
-                    <span title={s.date || ''}>{s.fileName || fmtDate(s.date)}</span>
-                    {isLast && <span className="cr-session-badge">Latest</span>}
-                  </td>
-                  <td>{s.handsDealt}</td>
-                  <td>{s.vpip != null ? `${s.vpip}%` : '—'}</td>
-                  <td>{s.pfr  != null ? `${s.pfr}%`  : '—'}</td>
-                  <td>{s.af   != null ? (s.af === 99 ? '∞' : s.af) : '—'}</td>
-                  <td>{s.threeBetPct != null ? `${s.threeBetPct}%` : '—'}</td>
-                  <td>{s.cbetPct    != null ? `${s.cbetPct}%`     : '—'}</td>
-                  <td>{s.wtsdPct   != null ? `${s.wtsdPct}%`     : '—'}</td>
-                  <td style={{ color: netColor(s.netChips), fontWeight: 600 }}>
-                    {fmtNet(s.netChips)}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
-}
-
-function SessionNarratives({ narratives }) {
-  if (!narratives || !narratives.length) return null;
-  return (
-    <div className="cr-session-narratives">
-      <h4 className="cr-col-title" style={{ marginBottom: 8 }}>What changed last session</h4>
-      {narratives.map((n, i) => (
-        <div key={i} className={`cr-session-narrative cr-session-narrative-${n.kind}`}>
-          <div className="cr-sn-title">
-            {n.kind === 'alert' ? '⚠ ' : '✓ '}{n.title}
-          </div>
-          <div className="cr-sn-body">{n.body}</div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function FocusBox({ items }) {
-  if (!items || !items.length) return null;
-  return (
-    <div className="cr-focus">
-      <h4 className="cr-col-title" style={{ marginBottom: 10 }}>🎯 Focus for your next session</h4>
-      <ol className="cr-focus-list">
-        {items.map((item, i) => (
-          <li key={i} className="cr-focus-item">
-            <span className="cr-focus-num">{i + 1}</span>
-            <div className="cr-focus-content">
-              <div className="cr-focus-badge">{item.badge}</div>
-              <div className="cr-focus-title">{item.title}</div>
-              <div className="cr-focus-action">{item.action}</div>
-            </div>
-          </li>
-        ))}
-      </ol>
-    </div>
-  );
 }
 
 // ─── Per-action analysis (pot odds + hand-strength heuristics) ──────────────
@@ -817,9 +720,9 @@ function rankKeyHands(p, getLog) {
       score *= 1.05;
       tags.push({ kind: 'variance', text: 'Suck-out — you got there on a late street. Good result, but don\'t plan on it happening twice.' });
     } else if (h.isSplit) {
-      tags.push({ kind: 'good', text: `Split the pot${h.wonAmount ? ` (+${h.wonAmount.toLocaleString()} chips)` : ''}${h.myHandName ? ` with ${h.myHandName}` : ''}.` });
+      tags.push({ kind: 'good', text: `Split the pot${h.wonAmount ? ` (${fmtNet(h.wonAmount)} chips)` : ''}${h.myHandName ? ` with ${h.myHandName}` : ''}.` });
     } else if (h.won) {
-      tags.push({ kind: 'good', text: `Won the pot${h.wonAmount ? ` (+${h.wonAmount.toLocaleString()} chips)` : ''}${h.myHandName ? ` with ${h.myHandName}` : ''}.` });
+      tags.push({ kind: 'good', text: `Won the pot${h.wonAmount ? ` (${fmtNet(h.wonAmount)} chips)` : ''}${h.myHandName ? ` with ${h.myHandName}` : ''}.` });
     } else if (h.wasShown) {
       tags.push({ kind: 'leak', text: `Lost at showdown${h.winnerHandName ? ` to ${h.winnerHandName}` : ''}${h.myHandName ? ` (you held ${h.myHandName})` : ''}.` });
     }
@@ -894,9 +797,9 @@ function tagsForHand(h, playerName, getLog) {
   } else if (h.isSuckOut) {
     tags.push({ kind: 'variance', text: 'Suck-out — you were behind and got there. Good result; don\'t rely on it repeating.' });
   } else if (h.isSplit) {
-    tags.push({ kind: 'good', text: `Split the pot${h.wonAmount ? ` (+${h.wonAmount.toLocaleString()} chips)` : ''}${h.myHandName ? ` with ${h.myHandName}` : ''}.` });
+    tags.push({ kind: 'good', text: `Split the pot${h.wonAmount ? ` (${fmtNet(h.wonAmount)} chips)` : ''}${h.myHandName ? ` with ${h.myHandName}` : ''}.` });
   } else if (h.won) {
-    tags.push({ kind: 'good', text: `Won${h.wonAmount ? ` +${h.wonAmount.toLocaleString()} chips` : ''}${h.myHandName ? ` with ${h.myHandName}` : ''}.` });
+    tags.push({ kind: 'good', text: `Won${h.wonAmount ? ` ${fmtNet(h.wonAmount)} chips` : ''}${h.myHandName ? ` with ${h.myHandName}` : ''}.` });
   } else if (h.wasShown) {
     tags.push({ kind: 'leak', text: `Lost at showdown${h.winnerHandName ? ` to ${h.winnerHandName}` : ''}${h.myHandName ? ` (held ${h.myHandName})` : ''}.` });
   } else if (enteredVoluntarily) {
@@ -918,107 +821,925 @@ function tagsForHand(h, playerName, getLog) {
   return tags;
 }
 
-function cardText(c) {
-  if (!c) return '??';
-  const suit = { s: '♠', h: '♥', d: '♦', c: '♣' }[c.suit] || '?';
-  return `${c.rank}${suit}`;
+// ─── Presentation helpers (no heuristics below this line) ────────────────────
+
+// Prose → sentences. A sentence ends at . ! ? followed by whitespace and then a
+// capital, a digit, a quote or a bracket, so "vs. pot odds" and "1.5-4" survive.
+function sentences(text) {
+  const out = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (!'.!?'.includes(text[i])) continue;
+    let end = i + 1;
+    while (end < text.length && /["”’')\]]/.test(text[end])) end++;
+    if (end >= text.length || !/\s/.test(text[end])) continue;
+    let next = end;
+    while (next < text.length && /\s/.test(text[next])) next++;
+    if (next < text.length && /[A-Z0-9"“(]/.test(text[next])) {
+      out.push(text.slice(start, end).trim());
+      start = next;
+      i = next - 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
 }
 
-function suitClass(c) { return c?.suit ? `cr-card cr-${c.suit}` : 'cr-card'; }
-
-const ACTION_VERB = {
-  fold: 'folded', check: 'checked', call: 'called',
-  bet: 'bet', raise: 'raised to',
-};
-
-function actionLine(step) {
-  const verb = ACTION_VERB[step.action] || step.action;
-  if (step.action === 'fold' || step.action === 'check') return verb;
-  return `${verb} ${(step.amount ?? step.delta ?? 0).toLocaleString()}`;
+// "VPIP 61.6% — too loose" → the number and what it means, same words.
+function splitTitle(title) {
+  const at = title.indexOf(' — ');
+  return at < 0 ? { stat: title, verdict: null } : { stat: title.slice(0, at), verdict: title.slice(at + 3) };
 }
 
-function StepRow({ step }) {
-  const v = step.verdict;
-  if (!v) return null;
-  return (
-    <li className={`cr-step cr-step-${v.tone}`}>
-      <div className="cr-step-head">
-        <span className="cr-step-street">{STREET_LABEL[step.street] || step.street}</span>
-        <span className="cr-step-action">{actionLine(step)}</span>
-        {step.toCall > 0 && step.action !== 'check' && (
-          <span className="cr-step-context">
-            facing {step.toCall.toLocaleString()} into {step.potBefore.toLocaleString()} pot
-          </span>
-        )}
-        {step.toCall === 0 && (step.action === 'bet' || step.action === 'raise') && step.potBefore > 0 && (
-          <span className="cr-step-context">into {step.potBefore.toLocaleString()} pot</span>
-        )}
+// Which sentence of a finding's body tells you what to do. It is the closing
+// sentence in every leak but the early-position one, where it sits in the middle.
+const INSTRUCTION_AT = [[/^EP VPIP/, 1]];
+function instructionOf(finding) {
+  const all = sentences(finding.body);
+  const rule = INSTRUCTION_AT.find(([re]) => re.test(finding.title));
+  return all[rule ? Math.min(rule[1], all.length - 1) : all.length - 1] || finding.body;
+}
+
+// ─── Voice ───────────────────────────────────────────────────────────────────
+// The heuristics above are written to the player ("you"). A report about
+// somebody else — the scouting report — reads in the third person. Sentences
+// whose advice or whose "they" would point at the wrong person when the pronouns
+// are simply swapped are written out by hand here, keyed by the sentence as the
+// viewer reads it; every other sentence only has its pronouns changed. The
+// viewer's own wording is never touched.
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const exact = (s) => new RegExp(`^${esc(s)}$`);
+const THIRD_PERSON = [
+  // Style
+  [exact('Opponents fold to your bets so you only get paid when they bluff.'), (m, N) => `Opponents fold to ${N}'s bets, so ${N} only gets paid when they bluff.`],
+  [exact('Stay disciplined when you get called.'), (m, N) => `${N} needs to stay disciplined when called.`],
+  [exact('Watch out for becoming predictable to observant opponents.'), () => 'The risk is becoming predictable to observant opponents.'],
+  // Findings
+  [exact('A range this narrow is exploitable: observant opponents fold every time you raise.'), (m, N) => `A range this narrow is exploitable: observant opponents fold every time ${N} raises.`],
+  [exact('Tighten early-position opens.'), (m, N) => `${N} should tighten early-position opens.`],
+  [exact('When you have a made hand or a strong draw, bet it.'), (m, N) => `With a made hand or a strong draw, ${N} should bet it.`],
+  [exact("Once opponents catch on they'll start calling down lighter and trapping you."), (m, N) => `Once opponents catch on they'll start calling down lighter and trapping ${N}.`],
+  [exact('Mix in some check-calls with medium-strength hands to balance.'), (m, N) => `${N} should mix in some check-calls with medium-strength hands to balance.`],
+  [exact('Add re-raises with JJ+/AK for value and suited connectors from position as bluffs — this makes you much tougher to play against.'), (m, N) => `${N} should add re-raises with JJ+/AK for value and suited connectors from position as bluffs — this makes them much tougher to play against.`],
+  [exact('Tighten from EP/MP and keep wider 3-bets reserved for the BTN and SB where you have positional cover.'), (m, N) => `${N} should tighten from EP/MP and keep wider 3-bets reserved for the BTN and SB, where they have positional cover.`],
+  [exact('Opponents will start floating or raising, knowing you bet regardless of the board.'), (m, N) => `Opponents will start floating or raising, knowing ${N} bets regardless of the board.`],
+  [exact('Check back on boards that miss your range (low, connected boards after EP opens) to keep opponents guessing.'), (m, N) => `${N} should check back on boards that miss their range (low, connected boards after EP opens) to keep opponents guessing.`],
+  [exact('When an opponent bets the turn and river, they typically have a strong holding — tighten your calling standards on later streets.'), (m, N) => `When an opponent bets the turn and river, that opponent typically has a strong holding — ${N} should tighten their calling standards on later streets.`],
+  [exact('Evaluate hand strength vs. pot odds before folding to aggression.'), (m, N) => `${N} should evaluate hand strength vs. pot odds before folding to aggression.`],
+  [exact('Fold these from early position and only play them in position with deep stacks and good implied odds.'), (m, N) => `${N} should fold these from early position and only play them in position with deep stacks and good implied odds.`],
+  [exact("Rule of thumb: if your hand isn't strong enough to value-bet, it usually isn't strong enough to call a big river bet."), () => "Rule of thumb: if a hand isn't strong enough to value-bet, it usually isn't strong enough to call a big river bet."],
+  [exact("Don't adjust strategy off small samples of bad runs."), (m, N) => `No reason for ${N} to adjust strategy off small samples of bad runs.`],
+  // Position
+  [exact('Stick to your strongest hands (TT+, AK, AQs) and fold the rest.'), (m, N) => `${N} should stick to their strongest hands (TT+, AK, AQs) and fold the rest.`],
+  [exact('Add suited connectors, small pairs, and suited aces to your BTN opening range — the positional advantage more than compensates for weaker cards.'), (m, N) => `${N} should add suited connectors, small pairs, and suited aces to their BTN opening range — the positional advantage more than compensates for weaker cards.`],
+  [exact('Default to folding or 3-betting from the SB; avoid completing with hands that play poorly out of position.'), (m, N) => `${N} should default to folding or 3-betting from the SB, and avoid completing with hands that play poorly out of position.`],
+  // What changed last session
+  [exact('Ask: were those extra hands profitable, or did they put you in tough "second-best" spots?'), (m, N) => `Ask: were those extra hands profitable, or did they put ${N} in tough "second-best" spots?`],
+  [/^Aim to stay near your (.+)% baseline\.$/, (m, N) => `${N} should aim to stay near their ${m[1]}% baseline.`],
+  [exact("Before calling a preflop raise, make sure you'd also raise this hand yourself."), (m, N) => `Before calling a preflop raise, ${N} should be sure they'd also raise the hand themselves.`],
+  [exact('Check whether late-position steal opportunities were also passed up.'), () => 'Worth checking whether late-position steal opportunities were also passed up.'],
+  [exact('Default to raise-or-fold preflop.'), (m, N) => `${N} should default to raise-or-fold preflop.`],
+  [exact('Passive play donates value — when you have a made hand, make your opponents pay to draw.'), (m, N) => `Passive play donates value — with a made hand, ${N} should make opponents pay to draw.`],
+  [exact('When you connect with the board, bet.'), (m, N) => `When ${N} connects with the board, they should bet.`],
+  [exact("Don't let opponents see free cards that could beat you."), (m, N) => `Opponents shouldn't get to see free cards that could beat ${N}.`],
+  [exact("If backed by good hand reading this is a positive shift — just ensure you're mixing in some check-calls so you're not purely mechanical with your betting."), () => "If backed by good hand reading this is a positive shift — as long as they're mixing in some check-calls so they're not purely mechanical with their betting."],
+  [exact('Follow up your preflop raises more consistently on flops that fit your range.'), (m, N) => `${N} should follow up their preflop raises more consistently on flops that fit their range.`],
+  [exact("More c-betting keeps opponents under pressure — just make sure you're picking good boards where your range has an advantage."), () => "More c-betting keeps opponents under pressure — as long as they're picking good boards where their range has an advantage."],
+  [exact('When opponents fire multiple barrels, they usually have something — be more selective about which hands you take to showdown.'), (m, N) => `When opponents fire multiple barrels, they usually have something — ${N} should be more selective about which hands to take to showdown.`],
+  [/^Ask yourself before calling a river bet: (.+)$/, (m, N) => `Before calling a river bet, ${N} should ask: ${m[1]}`],
+  [exact('After a big loss, review the 2-3 biggest pots you lost.'), (m, N) => `After a big loss, ${N} should review the 2-3 biggest pots lost.`],
+  [exact('Were they unavoidable, or were there earlier decision points you can improve?'), () => 'Were they unavoidable, or were there earlier decision points to improve?'],
+  // Hands
+  [exact('Consider 3-betting instead — keeps your range strong and builds the pot when ahead.'), () => '3-betting instead keeps their range strong and builds the pot when ahead.'],
+  [exact('These rarely flop strong enough to continue — fold preflop.'), () => 'These rarely flop strong enough to continue — better folded preflop.'],
+  [exact("Big value — get chips in while you're ahead."), () => 'Big value — getting chips in while ahead.'],
+  [exact('Needs fold equity to be +EV — pick boards your range hits hardest.'), () => 'Needs fold equity to be +EV — best on boards their range hits hardest.'],
+  [exact("These hands are -EV from most positions — fold preflop unless you're in late position with deep stacks."), () => 'These hands are -EV from most positions — better folded preflop unless in late position with deep stacks.'],
+  [exact("Good result, but don't plan on it happening twice."), () => 'Good result, but not one to plan on happening twice.'],
+  [exact("Good result; don't rely on it repeating."), () => 'Good result; not one to rely on repeating.'],
+  [exact("Pot odds and equity targets are exact; verdicts are heuristics from general TAG theory — they don't know your opponent or table dynamic."), () => "Pot odds and equity targets are exact; verdicts are heuristics from general TAG theory — they don't know the opponent or the table dynamic."],
+  [exact('Your stats per session — spot trends and inconsistencies across dates.'), (m, N) => `${N}'s stats per session — spot trends and inconsistencies across dates.`],
+];
+
+// The fallback for every sentence not written out above: pronouns only. "you"
+// becomes "they" (or "them" where it is the object), "your" becomes "their".
+const OBJECT_AFTER = /^(pushes|put|puts|trapping|makes|bluffing|opens|crushes|3-bet|beat|beats|against|for|to|on|off|with|gives|give|let|lets|cost|costs|pay|pays)$/i;
+const THEY = { "you're": "they're", "you've": "they've", "you'd": "they'd", "you'll": "they'll", yourself: 'themselves', yours: 'theirs', your: 'their' };
+function swapPronouns(text) {
+  const keepCase = (from, to) => (from[0] === from[0].toUpperCase() ? to[0].toUpperCase() + to.slice(1) : to);
+  return text.replace(/\b(you['’]re|you['’]ve|you['’]d|you['’]ll|yourself|yours|your|you)\b/gi, (m, _g, at, str) => {
+    const word = m.toLowerCase().replace('’', "'");
+    if (THEY[word]) return keepCase(m, THEY[word]);
+    const before = str.slice(0, at).match(/([A-Za-z0-9'-]+)\s*$/)?.[1] || '';
+    const after = str.slice(at + m.length);
+    const isObject = OBJECT_AFTER.test(before) || /^\s*([.;,:!?)]|$)/.test(after);
+    return keepCase(m, isObject ? 'them' : 'they');
+  });
+}
+
+function thirdPerson(text, name) {
+  if (!text) return text;
+  return sentences(text).map(sentence => {
+    for (const [pattern, write] of THIRD_PERSON) {
+      const m = sentence.match(pattern);
+      if (m) return write(m, name);
+    }
+    return swapPronouns(sentence);
+  }).join(' ');
+}
+
+// How the report speaks to this reader: as written for the viewer, in the third
+// person about anybody else — and, for everyone, with made hands in sentence
+// case ("Two pair") like the rest of the app.
+function voiceFor(isViewer, name) {
+  return isViewer ? (text) => plainHandNames(text) : (text) => plainHandNames(thirdPerson(text, name));
+}
+
+// Stat names in a title or chip, each explained where it is read.
+const STAT_TERMS = [
+  ['Showdowns won', { k: 'wsd' }],
+  ['VPIP', { k: 'vpip' }],
+  ['PFR', { k: 'pfr' }],
+  ['AF', { k: 'af' }],
+  ['3-bet', { k: 'threeBet' }],
+  ['C-bet', { k: 'cbet' }],
+  ['WTSD', { k: 'wtsd' }],
+  ['W$SD', { k: 'wsd' }],
+  ['Limping', { help: 'Entering a pot before the flop by calling the big blind rather than raising: the gap between VPIP and PFR.' }],
+  ['limping', { help: 'Entering a pot before the flop by calling the big blind rather than raising: the gap between VPIP and PFR.' }],
+  ['EP', { help: 'Early position: the first seats to act before the flop, with most of the table still to act behind.' }],
+  ['SB', { help: 'Small blind: the seat to the left of the button. It posts half a big blind and acts first after the flop.' }],
+];
+const STAT_RE = new RegExp(`(${STAT_TERMS.map(([w]) => w.replace(/[$-]/g, '\\$&')).join('|')})(?![A-Za-z])`, 'g');
+
+// Each term is its own control: it opens on its own hover or focus, never
+// because something around it was focused.
+function StatText({ text }) {
+  const parts = String(text).split(STAT_RE);
+  return parts.map((part, i) => {
+    const term = i % 2 === 1 && STAT_TERMS.find(([w]) => w === part);
+    if (!term) return part;
+    return <Term key={i} {...term[1]} label={term[1].k ? undefined : part}>{part}</Term>;
+  });
+}
+
+// One focus item, ready to print: the instruction leads, the number that
+// prompted it follows, and the reasoning is the full original text.
+function focusView(item, speak, lastSession) {
+  if (item.from === 'session') {
+    return {
+      key: item.title,
+      headline: speak(item.action),
+      stat: speak(item.title),
+      verdict: null,
+      scope: lastSession ? `Last session, ${lastSession}` : 'Last session',
+      metric: item.badge,
+      why: speak(item.source.body),
+    };
+  }
+  const { stat, verdict } = splitTitle(item.title);
+  return {
+    key: item.title,
+    headline: speak(instructionOf(item.source)),
+    stat: speak(stat),
+    verdict: verdict && speak(verdict),
+    scope: null,
+    metric: null,
+    why: speak(item.source.body),
+  };
+}
+
+// Everything the report says about one player, derived once per render pass.
+function buildCoachModel(player, sessions, playerConfig) {
+  const perSessionStats    = getPerSessionStats(sessions, player.name, playerConfig);
+  const findings           = buildFindings(player);
+  const positionalFindings = buildPositionalFindings(player);
+  const narratives         = buildSessionNarratives(perSessionStats);
+  // Short dates carry the year only when this player's hands span more than one.
+  const showYear = spansYears((player.handsHistory || []).map(h => h.sessionDate));
+  const last = perSessionStats[perSessionStats.length - 1];
+  return {
+    perSessionStats,
+    archetype: styleArchetype(player),
+    narratives,
+    focus:    buildNextSessionFocus(findings, positionalFindings, narratives),
+    positional: new Set(positionalFindings),
+    wins:     [...findings, ...positionalFindings].filter(f => f.kind === 'good'),
+    leaks:    [...findings, ...positionalFindings].filter(f => f.kind === 'leak'),
+    variance: findings.filter(f => f.kind === 'variance'),
+    showYear,
+    lastSession: last?.date ? fmtDateShort(last.date, { year: showYear }) : null,
+  };
+}
+
+// Below this many hands there is no report. The stat checks above only run from
+// FULL_SAMPLE hands, and the showdown check from MIN_SHOWDOWNS showdowns.
+const MIN_HANDS = 10;
+const FULL_SAMPLE = 30;
+const MIN_SHOWDOWNS = 8;
+
+const TONE_ICON = { good: 'check', positive: 'check', leak: 'alert', alert: 'alert', variance: 'dice' };
+const TONE_CLASS = { good: 'callout-good', positive: 'callout-good', leak: 'callout-leak', alert: 'callout-warn', variance: 'callout-warn' };
+
+// A tone's icon, or a quiet dot for a neutral note.
+function ToneIcon({ tone }) {
+  return TONE_ICON[tone] ? <Icon name={TONE_ICON[tone]} /> : <span className="tone-dot" aria-hidden="true" />;
+}
+
+function FocusStat({ view }) {
+  if (view.scope) {
+    return (
+      <div className="focus-stat">
+        <span className="badge badge-outline">{view.scope}</span>
+        {view.metric && <span className="badge">{view.metric}</span>}
+        <span><StatText text={view.stat} /></span>
       </div>
-      <div className="cr-step-text">{v.text}</div>
-    </li>
-  );
-}
-
-function KeyHandCard({ scored, isMerged, playerName, expanded, onToggle, getLog, onReplay }) {
-  const { h, tags } = scored;
-  const steps = expanded ? analyzeHandActions(h, playerName, getLog(h)) : [];
-  const log = getLog(h);
-
+    );
+  }
   return (
-    <div className="cr-hand-card">
-      <button className="cr-hand-header cr-hand-header-btn" onClick={onToggle}>
-        <span className="cr-hand-num">
-          Hand #{h.num}
-          {isMerged && h.sessionDate && <span className="cr-hand-date"> · {h.sessionDate}</span>}
-        </span>
-        <span className="cr-hand-pot">Pot: {h.potSize.toLocaleString()}</span>
-        <span className="cr-hand-chevron">{expanded ? '▾' : '▸'}</span>
-      </button>
-      <div className="cr-hand-body">
-        <div className="cr-hand-cards">
-          <span className={suitClass(h.c1)}>{cardText(h.c1)}</span>
-          <span className={suitClass(h.c2)}>{cardText(h.c2)}</span>
-          {h.board?.length > 0 && (
-            <>
-              <span className="cr-hand-sep">·</span>
-              {h.board.map((b, i) => (
-                <span key={i} className={suitClass(b)}>{cardText(b)}</span>
-              ))}
-            </>
-          )}
-        </div>
-        <ul className="cr-tag-list">
-          {tags.map((t, i) => (
-            <li key={i} className={`cr-tag cr-tag-${t.kind}`}>{t.text}</li>
-          ))}
-        </ul>
-        {log.length > 0 && (
-          <button className="replay-btn" style={{ marginTop: 6, alignSelf: 'flex-start' }} onClick={e => { e.stopPropagation(); onReplay(h, log); }}>
-            ▶ Replay
-          </button>
-        )}
-        {expanded && (
-          steps.length > 0 ? (
-            <div className="cr-steps-wrap">
-              <div className="cr-steps-title">Action-by-action breakdown</div>
-              <ul className="cr-step-list">
-                {steps.map((s, i) => <StepRow key={i} step={s} />)}
-              </ul>
-              <p className="cr-steps-note">
-                Pot odds and equity targets are exact; verdicts are heuristics from general TAG theory — they don't know your opponent or table dynamic.
-              </p>
-            </div>
-          ) : (
-            <p className="cr-empty" style={{ marginTop: 8 }}>
-              No detailed action log captured for this hand.
-            </p>
-          )
-        )}
-      </div>
+    <div className="focus-stat">
+      <span className="badge"><span><StatText text={view.stat} /></span></span>
+      {view.verdict && <span>{view.verdict}</span>}
     </div>
   );
 }
 
+// Compact teaser for the player Overview: up to three things to work on, and a
+// way into the full report. Same data props as CoachingReport, plus `onOpen`.
+// Renders nothing when there is nothing to say.
+export function CoachFocus({ player, isViewer = false, sessions = [], playerConfig = null, onOpen }) {
+  const model = useMemo(() => buildCoachModel(player, sessions, playerConfig), [player, sessions, playerConfig]);
+  if (!player || (player.handsDealt || 0) < MIN_HANDS || model.focus.length === 0) return null;
+  const speak = voiceFor(isViewer, player.name);
+  const views = model.focus.map(item => focusView(item, speak, model.lastSession));
+  return (
+    <section className="coach-focus" aria-label={isViewer ? 'Your next session' : `${player.name}'s next session`}>
+      <div className="section-head">
+        <div>
+          <h3 className="section-heading">{isViewer ? 'Your next session' : `${player.name}'s next session`}</h3>
+          <p className="section-sub">
+            {isViewer ? 'The changes most likely to help, from the coaching report.' : `The changes most likely to help ${player.name}, from the scouting report.`}
+          </p>
+        </div>
+        {onOpen && (
+          <button type="button" className="btn btn-sm" onClick={onOpen}>
+            {isViewer ? 'Full report' : 'Full scouting report'}<Icon name="arrow-right" />
+          </button>
+        )}
+      </div>
+      <ol className="focus-list focus-list-compact">
+        {views.map((view, i) => (
+          <li key={view.key} className="focus-item">
+            <span className="focus-num num" aria-hidden="true">{i + 1}</span>
+            <div className="focus-body">
+              <p className="focus-headline">{view.headline}</p>
+              <FocusStat view={view} />
+            </div>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+// The report's own version of the same three items: each can show its reasoning.
+function NextSession({ views, heading }) {
+  const [openKey, setOpenKey] = useState(null);
+  const baseId = useId();
+  return (
+    <section className="coach-block" aria-labelledby={`${baseId}-h`}>
+      <h3 className="coach-h" id={`${baseId}-h`}>{heading}</h3>
+      <ol className="focus-list">
+        {views.map((view, i) => {
+          const open = openKey === view.key;
+          const whyId = `${baseId}-why-${i}`;
+          return (
+            <li key={view.key} className="focus-item">
+              <span className="focus-num num" aria-hidden="true">{i + 1}</span>
+              <div className="focus-body">
+                <p className="focus-headline">{view.headline}</p>
+                <div className="focus-meta">
+                  <FocusStat view={view} />
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    aria-expanded={open}
+                    aria-controls={open ? whyId : undefined}
+                    onClick={() => setOpenKey(open ? null : view.key)}
+                  >
+                    Why?<span className="sr-only"> {view.stat}</span><Icon name="chevron-down" className="ico-chev" />
+                  </button>
+                </div>
+                {open && <p className="focus-why" id={whyId}>{view.why}</p>}
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}
+
+// ─── Scorecard ───────────────────────────────────────────────────────────────
+// The player's numbers against the textbook bands in this file's header
+// (VPIP 18-28, PFR 12-22, VPIP-PFR gap ≤ 5, AF 1.5-4, W$SD ≥ 50). `max` only
+// sets where a value falls along the track. A number is only called above,
+// below or in range once the sample is big enough for the checks above to have
+// judged it; W$SD is not shown at all before then, as it never was.
+const GAP_HELP = 'VPIP minus PFR: the share of hands entered without raising. A small gap means most hands played were raised.';
+const SCORE = [
+  { key: 'vpip', label: <Term k="vpip">VPIP</Term>, name: 'VPIP', lo: 18, hi: 28, max: 100, range: '18–28%', fmt: fmtPct },
+  { key: 'pfr', label: <Term k="pfr">PFR</Term>, name: 'PFR', lo: 12, hi: 22, max: 60, range: '12–22%', fmt: fmtPct },
+  { key: 'gap', label: <Term help={GAP_HELP} label="VPIP–PFR gap">VPIP–PFR gap</Term>, name: 'VPIP–PFR gap', lo: 0, hi: 5, max: 60, range: '5% or less', fmt: fmtPct },
+  { key: 'af', label: <Term k="af">AF</Term>, name: 'AF', lo: 1.5, hi: 4, max: 6, range: '1.5–4', fmt: fmtAF },
+  { key: 'wsd', label: <Term k="wsd">W$SD</Term>, name: 'W$SD', lo: 50, hi: 100, max: 100, range: '50% or more', fmt: fmtPct },
+];
+
+function scoreValues(p) {
+  const shown = (p.handsHistory || []).filter(h => h.wasShown);
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const enoughHands = (p.handsDealt || 0) >= FULL_SAMPLE;
+  const enoughShowdowns = shown.length >= MIN_SHOWDOWNS;
+  return {
+    showdowns: shown.length,
+    vpip: { v: num(p.vpip), judged: enoughHands },
+    pfr: { v: num(p.pfr), judged: enoughHands },
+    gap: { v: num(p.vpip) != null && num(p.pfr) != null ? +(p.vpip - p.pfr).toFixed(1) : null, judged: enoughHands },
+    af: { v: num(p.af), judged: enoughHands && (p.totalCalls || 0) + (p.totalBetsRaises || 0) >= 20 },
+    wsd: { v: enoughShowdowns ? 100 * shown.filter(h => h.won).length / shown.length : null, judged: enoughShowdowns },
+  };
+}
+
+function Scorecard({ player }) {
+  const values = scoreValues(player);
+  return (
+    <div className="score-grid">
+      {SCORE.map(m => {
+        const { v, judged } = values[m.key];
+        const state = v == null ? 'none' : !judged ? 'early' : v < m.lo ? 'below' : v > m.hi ? 'above' : 'in';
+        const at = v == null ? 0 : Math.max(0, Math.min(100, (m.key === 'af' && v === 99 ? 1 : v / m.max) * 100));
+        const text = v == null ? '—' : m.fmt(v);
+        const few = m.key === 'wsd' ? `${plural(values.showdowns, 'showdown')} so far` : 'Too few hands to judge';
+        const words = {
+          none: m.key === 'wsd' ? few : 'no data yet',
+          early: `too few hands to judge against the textbook range of ${m.range}`,
+          below: `below the textbook range of ${m.range}`,
+          above: `above the textbook range of ${m.range}`,
+          in: `inside the textbook range of ${m.range}`,
+        }[state];
+        return (
+          <div key={m.key} className="score">
+            <div className="score-top">
+              <span className="stat-label">{m.label}</span>
+              <span className="score-val num">{text}</span>
+            </div>
+            <div className="score-meter" role="img" aria-label={`${m.name} ${text}, ${words}`}>
+              <span className="score-band" style={{ '--from': `${(m.lo / m.max) * 100}%`, '--w': `${((m.hi - m.lo) / m.max) * 100}%` }} />
+              {v != null && <span className="score-mark" style={{ '--at': `${at}%` }} />}
+            </div>
+            <div className="score-foot">
+              <span>Textbook {m.range}</span>
+              {state === 'in' && <span className="score-state score-in"><Icon name="check" />In range</span>}
+              {state === 'above' && <span className="score-state"><Icon name="arrow-up" />Above</span>}
+              {state === 'below' && <span className="score-state"><Icon name="arrow-down" />Below</span>}
+              {(state === 'early' || (state === 'none' && m.key === 'wsd')) && <span>{few}</span>}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ─── Findings ────────────────────────────────────────────────────────────────
+
+// A list of titles; each opens to its reasoning. The toggle is a button whose
+// hit area covers the row; the stat names in the title are separate controls
+// above it, so each explains itself on its own hover or focus only.
+function FindingList({ findings, tone, openSet, onToggle, speak }) {
+  const baseId = useId();
+  return (
+    <ul className="finding-list">
+      {findings.map((f, i) => {
+        const open = openSet.has(f.title);
+        const bodyId = `${baseId}-b${i}`;
+        const titleId = `${baseId}-t${i}`;
+        return (
+          <li key={f.title} className={`finding ${TONE_CLASS[tone] || ''}`}>
+            <div className="finding-head">
+              <button
+                type="button"
+                className="finding-toggle"
+                aria-expanded={open}
+                aria-controls={open ? bodyId : undefined}
+                aria-labelledby={titleId}
+                onClick={() => onToggle(f.title)}
+              >
+                <Icon name="chevron-down" className="ico-chev" />
+              </button>
+              <ToneIcon tone={tone} />
+              <span className="finding-title" id={titleId}><StatText text={speak(f.title)} /></span>
+            </div>
+            {open && <p className="finding-body" id={bodyId}>{speak(f.body)}</p>}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+// ─── Sessions ────────────────────────────────────────────────────────────────
+
+function SessionTable({ rows, sessionId }) {
+  const newestFirst = rows.slice().reverse();
+  const latestId = rows[rows.length - 1]?.id;
+  const pct = (v, dp) => (v == null ? '—' : fmtPct(v, dp));
+  return (
+    <div className="table-wrap">
+      <table className="data-table data-table-compact">
+        <thead>
+          <tr>
+            <th className="col-sticky">Session</th>
+            <th className="num">Net</th>
+            <th className="num">Hands</th>
+            <th className="num"><Term k="vpip">VPIP</Term></th>
+            <th className="num"><Term k="pfr">PFR</Term></th>
+            <th className="num"><Term k="af">AF</Term></th>
+            <th className="num"><Term k="threeBet">3-Bet</Term></th>
+            <th className="num"><Term k="cbet">C-Bet</Term></th>
+            <th className="num"><Term k="wtsd">WTSD</Term></th>
+          </tr>
+        </thead>
+        <tbody>
+          {newestFirst.map((s, i) => {
+            const current = sessionId != null && s.id === sessionId;
+            return (
+              <tr key={s.id || i} className={current ? 'is-selected' : undefined}>
+                <td className="col-sticky">
+                  <span className="coach-session-name">{s.date ? fmtDateLong(s.date) : s.fileName}</span>
+                  {current && <span className="badge badge-accent">This session</span>}
+                  {s.id === latestId && <span className="badge badge-outline">Latest</span>}
+                </td>
+                <td className={`num ${netClass(s.netChips)}`}>{fmtNet(s.netChips)}</td>
+                <td className="num">{fmtChips(s.handsDealt)}</td>
+                <td className="num">{pct(s.vpip)}</td>
+                <td className="num">{pct(s.pfr)}</td>
+                <td className="num">{s.af == null ? '—' : fmtAF(s.af)}</td>
+                <td className="num">{pct(s.threeBetPct, 0)}</td>
+                <td className="num">{pct(s.cbetPct, 0)}</td>
+                <td className="num">{pct(s.wtsdPct, 0)}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function SessionsPanel({ rows, narratives, sessionId, speak }) {
+  const last = rows[rows.length - 1];
+  return (
+    <div className="coach-stack">
+      {/* With one note or none, it sits beside the heading rather than under it. */}
+      <section className={narratives.length <= 1 ? 'coach-split' : undefined}>
+        <div>
+          <h4 className="coach-h">What changed last session</h4>
+          <p className="coach-sub">
+            {last?.date ? fmtDateLong(last.date) : 'The latest session'} against the average of the {plural(rows.length - 1, 'session')} before it.
+          </p>
+        </div>
+        {narratives.length === 0 ? (
+          <p className="empty-inline">No stat moved far enough from that average to call out.</p>
+        ) : (
+          <ul className="note-list">
+            {narratives.map(n => (
+              <li key={n.title} className={`callout ${TONE_CLASS[n.kind] || ''}`}>
+                <ToneIcon tone={n.kind} />
+                <div className="callout-body">
+                  <div className="callout-title"><StatText text={speak(n.title)} /></div>
+                  <p>{speak(n.body)}</p>
+                  {n.focus && (
+                    <p className="note-next">
+                      <span className="note-next-label">Next time<span className="sr-only">: </span></span>
+                      {speak(n.focus)}
+                    </p>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      <section>
+        <h4 className="coach-h">Session by session</h4>
+        <p className="coach-sub">{speak('Your stats per session — spot trends and inconsistencies across dates.')}</p>
+        <SessionTable rows={rows} sessionId={sessionId} />
+      </section>
+    </div>
+  );
+}
+
+// ─── Hands to review ─────────────────────────────────────────────────────────
+
+const STEP_VERB = { fold: 'folded', check: 'checked', call: 'called', bet: 'bet', raise: 'raised to' };
+
+function stepLine(step) {
+  const verb = STEP_VERB[step.action] || step.action;
+  if (step.action === 'fold' || step.action === 'check') return verb;
+  return `${verb} ${fmtChips(step.amount ?? step.delta ?? 0)}`;
+}
+
+function stepContext(step) {
+  if (step.toCall > 0 && step.action !== 'check') return `facing ${fmtChips(step.toCall)} into ${fmtChips(step.potBefore)} pot`;
+  if (step.toCall === 0 && (step.action === 'bet' || step.action === 'raise') && step.potBefore > 0) return `into ${fmtChips(step.potBefore)} pot`;
+  return null;
+}
+
+function HandSteps({ steps, speak }) {
+  if (!steps.length) return <p className="empty-inline">No detailed action log captured for this hand.</p>;
+  return (
+    <div className="hand-steps">
+      <div className="t-label">Action-by-action breakdown</div>
+      <ol className="step-list">
+        {steps.filter(s => s.verdict).map((step, i) => {
+          const context = stepContext(step);
+          return (
+            <li key={i} className={`callout ${TONE_CLASS[step.verdict.tone] || ''}`}>
+              <ToneIcon tone={step.verdict.tone} />
+              <div className="callout-body">
+                <div className="step-head">
+                  <span className="badge badge-outline">{STREET_LABEL[step.street] || step.street}</span>
+                  <span className="step-action num">{stepLine(step)}</span>
+                  {context && <span className="step-context num">{context}</span>}
+                </div>
+                <p>{speak(step.verdict.text)}</p>
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      <p className="t-caption hand-steps-note">
+        {speak("Pot odds and equity targets are exact; verdicts are heuristics from general TAG theory — they don't know your opponent or table dynamic.")}
+      </p>
+    </div>
+  );
+}
+
+// A hand worth a second look, told with the shared story card: the player's own
+// result beside the pot, what the coach noticed, and the graded actions inside.
+function ReviewHand({ h, tags, who, isMerged, showYear, expanded, onToggle, log, steps, onReplay, speak }) {
+  const result = (
+    <span className="hand-result">
+      {typeof h.net === 'number' && <span className={`hand-net num ${netClass(h.net)}`}>{who} {fmtNet(h.net)}</span>}
+      {h.potSize > 0 && <span className="hand-pot num">pot {fmtChips(h.potSize)}</span>}
+    </span>
+  );
+  const notes = tags.length > 0 && (
+    <ul className="hand-notes">
+      {tags.map((t, i) => (
+        <li key={i} className={`callout ${TONE_CLASS[t.kind] || ''}`}>
+          <ToneIcon tone={t.kind} />
+          <span className="callout-body">{speak(t.text)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+  return (
+    <BigPotCard h={h} isMerged={isMerged} showYear={showYear} amountNode={result} versus={notes} expanded={expanded} onToggle={onToggle} log={log} onReplay={onReplay}>
+      {expanded && <HandSteps steps={steps} speak={speak} />}
+    </BigPotCard>
+  );
+}
+
+const SEARCH_LIMIT = 10;
+// Newest session first, then in the order the hands were played.
+const byNewest = (a, b) => (b.sessionDate || '').localeCompare(a.sessionDate || '') || a.num - b.num;
+
+function HandsPanel({ player, isMerged, isViewer, showYear, getLog, onReplay, onOpenHands, speak }) {
+  const [showAll, setShowAll] = useState(false);
+  const [openKey, setOpenKey] = useState(null);
+  const [query, setQuery] = useState('');
+  const searchId = useId();
+  const inputRef = useRef(null);
+
+  const keyHands = useMemo(() => rankKeyHands(player, getLog), [player, getLog]);
+  const parsed = useMemo(() => parseHandQuery(query), [query]);
+  const matches = useMemo(
+    () => (parsed ? (player.handsHistory || []).filter(h => matchesHandQuery(h, parsed)).sort(byNewest) : []),
+    [parsed, player.handsHistory],
+  );
+
+  const who = isViewer ? 'You' : player.name;
+  const searching = query.trim().length > 0;
+  const rows = searching
+    ? matches.slice(0, SEARCH_LIMIT).map(h => ({ h, tags: tagsForHand(h, player.name, getLog) }))
+    : (showAll ? keyHands : keyHands.slice(0, 3));
+  const handKey = (h) => `${h.sessionId ?? ''}_${h.num}`;
+  const clear = () => { setQuery(''); setOpenKey(null); inputRef.current?.focus(); };
+  // What a screen reader hears as the list changes under the search box.
+  const status = !searching ? '' : !parsed ? 'Unrecognised query.' : matches.length === 0 ? 'No matching hands found.' : `${plural(matches.length, 'matching hand')}.`;
+
+  return (
+    <div className="coach-stack">
+      <div className="hands-head">
+        <div>
+          <h4 className="coach-h">{searching ? 'Search results' : 'Key hands'}</h4>
+          <p className="coach-sub">
+            {searching
+              ? 'Any hand, by number or hole cards, with the same coaching breakdown.'
+              : 'Highest-impact hands, weighted by pot size and misplays. Open a hand for the action-by-action breakdown with pot odds.'}
+          </p>
+        </div>
+        <div className="hands-search">
+          <label className="sr-only" htmlFor={searchId}>Find a hand by number or hole cards</label>
+          <span className="input-wrap">
+            <Icon name="search" />
+            <input
+              ref={inputRef}
+              id={searchId}
+              className="input"
+              type="text"
+              inputMode="search"
+              autoComplete="off"
+              placeholder="Hand 42, or cards: AA, AKs, KQ"
+              value={query}
+              onChange={e => { setQuery(e.target.value); setOpenKey(null); }}
+            />
+          </span>
+          {searching && (
+            <button type="button" className="btn btn-ghost btn-icon" aria-label="Clear search" onClick={clear}>
+              <Icon name="x" />
+            </button>
+          )}
+          {onOpenHands && (
+            <button type="button" className="btn" onClick={() => onOpenHands(parsed?.type === 'num' ? `#${parsed.num}` : (query.trim() || undefined))}>
+              All hands<Icon name="arrow-right" />
+            </button>
+          )}
+        </div>
+      </div>
+      <p className="sr-only" role="status" aria-live="polite">{status}</p>
+
+      {searching && !parsed && (
+        <p className="empty-inline">
+          Unrecognised query — try a hand number like <code>42</code>, or hole cards like <code>AA</code>, <code>AKs</code>, <code>KQ</code>.
+        </p>
+      )}
+      {searching && parsed && matches.length === 0 && <p className="empty-inline">No matching hands found.</p>}
+      {!searching && keyHands.length === 0 && (
+        <p className="empty-inline">
+          No hands with known hole cards yet — {isViewer ? 'play more hands' : 'this player needs to reach showdown'} for a per-hand breakdown.
+        </p>
+      )}
+
+      {rows.length > 0 && (
+        <div className="hand-list">
+          {rows.map(({ h, tags }) => {
+            const key = handKey(h);
+            const log = getLog(h);
+            const expanded = openKey === key;
+            return (
+              <ReviewHand
+                key={key}
+                h={h}
+                tags={tags}
+                who={who}
+                isMerged={isMerged}
+                showYear={showYear}
+                expanded={expanded}
+                onToggle={() => setOpenKey(expanded ? null : key)}
+                log={log}
+                steps={expanded ? analyzeHandActions(h, player.name, log) : []}
+                onReplay={() => onReplay(h, log)}
+                speak={speak}
+              />
+            );
+          })}
+        </div>
+      )}
+
+      {searching && matches.length > SEARCH_LIMIT && (
+        <p className="t-caption">Showing the first {SEARCH_LIMIT} of {plural(matches.length, 'matching hand')}.</p>
+      )}
+      {!searching && keyHands.length > 3 && (
+        <div>
+          <button type="button" className="btn btn-sm" onClick={() => setShowAll(v => !v)}>
+            {showAll ? 'Show fewer' : `Show ${keyHands.length - 3} more`}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── The report ──────────────────────────────────────────────────────────────
+
+// The report's own sections. Two rows of tabs already sit above this point (the
+// session's and the player's) and chips already mean "player" and "filter" on
+// this screen, so this is a full-width segmented switch: one thumb on a track,
+// equal cells. It is a tablist all the same — one tab stop, arrows / Home / End
+// move and select. Counts are dropped on a phone (the lists repeat them).
+function SectionSwitch({ id, label, tabs, value, onChange }) {
+  const listRef = useRef(null);
+  function onKeyDown(e) {
+    const at = tabs.findIndex(t => t.id === value);
+    let to;
+    if (e.key === 'ArrowRight') to = (at + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') to = (at - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') to = 0;
+    else if (e.key === 'End') to = tabs.length - 1;
+    else return;
+    e.preventDefault();
+    onChange(tabs[to].id);
+    listRef.current?.querySelector(`[data-tab="${tabs[to].id}"]`)?.focus();
+  }
+  return (
+    <div ref={listRef} role="tablist" aria-label={label} className="seg coach-switch" onKeyDown={onKeyDown}>
+      {tabs.map(t => {
+        const selected = t.id === value;
+        return (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            id={`${id}-tab-${t.id}`}
+            data-tab={t.id}
+            className={selected ? 'seg-btn is-active' : 'seg-btn'}
+            aria-selected={selected}
+            aria-controls={selected ? `${id}-panel-${t.id}` : undefined}
+            tabIndex={selected ? 0 : -1}
+            onClick={() => { if (!selected) onChange(t.id); }}
+          >
+            {t.label}
+            {t.count != null && <span className="coach-switch-count only-wide">{fmtChips(t.count)}</span>}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function Report({ player, isMerged, isViewer, handActionLogs, sessions, playerConfig, sessionId, onOpenHands }) {
+  const model = useMemo(() => buildCoachModel(player, sessions, playerConfig), [player, sessions, playerConfig]);
+  const [tab, setTab] = useState('work');
+  // Strengths and the variance note are short, so they start open; leaks start
+  // as a scannable list of titles.
+  const [openFindings, setOpenFindings] = useState(() => new Set([...model.wins, ...model.variance].map(f => f.title)));
+  const [replay, setReplay] = useState(null);
+  const tabsId = useId();
+
+  const getLog = useCallback(
+    (h) => handActionLogs[h.sessionId ? `${h.sessionId}_${h.num}` : h.num] ?? h.actionLog ?? [],
+    [handActionLogs],
+  );
+  const toggleFinding = (title) => setOpenFindings(prev => {
+    const next = new Set(prev);
+    if (next.has(title)) next.delete(title); else next.add(title);
+    return next;
+  });
+
+  const name = player.name;
+  const speak = useMemo(() => voiceFor(isViewer, name), [isViewer, name]);
+  const title = isViewer ? 'Coaching report' : 'Scouting report';
+  const intro = (
+    <>
+      How {isViewer ? 'you' : name} played — and what poker theory says about it.
+      {isMerged && ' Numbers are aggregated across the selected sessions.'}{' '}
+      {isViewer
+        ? 'Every hand dealt to this player is in the dataset, so preflop entry decisions are graded too.'
+        : "Action-by-action breakdowns are only available for hands this player took to showdown — preflop folds don't reveal cards."}
+    </>
+  );
+
+  if ((player.handsDealt || 0) < MIN_HANDS) {
+    return (
+      <div className="coach">
+        <header className="coach-head">
+          <h2 className="section-heading">{title}</h2>
+        </header>
+        <div className="empty-state">
+          <Icon name="target" />
+          <div className="empty-title">Not enough hands yet ({fmtChips(player.handsDealt || 0)} dealt)</div>
+          <p className="empty-body">
+            {isViewer
+              ? `Coaching feedback needs at least ${MIN_HANDS} hands to be meaningful — play more or merge more sessions to populate this view.`
+              : `Coaching feedback needs at least ${MIN_HANDS} hands to be meaningful — this view fills in once ${name} has played more, or more sessions are merged.`}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const views = model.focus.map(item => focusView(item, speak, model.lastSession));
+  const mainLeaks = model.leaks.filter(f => !model.positional.has(f));
+  const seatLeaks = model.leaks.filter(f => model.positional.has(f));
+  const hasSessions = model.perSessionStats.length >= 2;
+  const smallSample = (player.handsDealt || 0) < FULL_SAMPLE;
+
+  const tabs = [
+    { id: 'work', label: 'Work on', count: model.leaks.length },
+    { id: 'well', label: 'Doing well', count: model.wins.length },
+    ...(hasSessions ? [{ id: 'sessions', label: 'Sessions', count: model.perSessionStats.length }] : []),
+    { id: 'hands', label: 'Hands' },
+  ];
+  const activeTab = tabs.some(t => t.id === tab) ? tab : 'work';
+
+  return (
+    <div className="coach">
+      {replay && (
+        <HandReplayer
+          log={replay.log}
+          hand={replay.hand}
+          heroName={name}
+          heroCards={replay.heroCards}
+          context={replay.hand.sessionDate ? fmtDateLong(replay.hand.sessionDate) : null}
+          onClose={() => setReplay(null)}
+        />
+      )}
+
+      <header className="coach-head">
+        <h2 className="section-heading">{title}</h2>
+        <p className="section-sub">{intro}</p>
+      </header>
+
+      <div className="coach-top">
+        {views.length > 0 && <NextSession views={views} heading={isViewer ? 'Your next session' : `${name}'s next session`} />}
+        <section className="coach-block">
+          <h3 className="coach-h">{isViewer ? 'Your style' : `${name}'s style`}</h3>
+          <p className="coach-style-name">{model.archetype.name}</p>
+          <p className="coach-prose">{speak(model.archetype.body)}</p>
+          <div className="score-head">
+            <span className="t-label">Against the textbook</span>
+            <span className="t-caption">Rules of thumb for 6–9 handed home games, not solver output.</span>
+          </div>
+          <Scorecard player={player} />
+          {smallSample && (
+            <p className="t-caption">Based on {plural(player.handsDealt, 'hand')}: most checks need at least {FULL_SAMPLE}, so read these as a rough guide.</p>
+          )}
+        </section>
+      </div>
+
+      <SectionSwitch id={tabsId} label={`${title} sections`} tabs={tabs} value={activeTab} onChange={setTab} />
+
+      <TabPanel tabs={tabsId} value={activeTab} className="coach-panel">
+        {activeTab === 'work' && (
+          <div className="coach-stack">
+            {model.leaks.length === 0 ? (
+              <p className="empty-inline">No major leaks detected — numbers are within healthy bands. Focus on hand-reading and position from here.</p>
+            ) : (
+              <>
+                {mainLeaks.length > 0 && <FindingList findings={mainLeaks} tone="leak" openSet={openFindings} onToggle={toggleFinding} speak={speak} />}
+                {seatLeaks.length > 0 && (
+                  <section>
+                    <h4 className="coach-h">By position</h4>
+                    <FindingList findings={seatLeaks} tone="leak" openSet={openFindings} onToggle={toggleFinding} speak={speak} />
+                  </section>
+                )}
+              </>
+            )}
+            {model.variance.length > 0 && (
+              <section>
+                <h4 className="coach-h">Variance, not a leak</h4>
+                <FindingList findings={model.variance} tone="variance" openSet={openFindings} onToggle={toggleFinding} speak={speak} />
+              </section>
+            )}
+          </div>
+        )}
+
+        {activeTab === 'well' && (
+          model.wins.length === 0
+            ? <p className="empty-inline">No clear strengths jumped out yet. With more hands the picture sharpens.</p>
+            : <FindingList findings={model.wins} tone="good" openSet={openFindings} onToggle={toggleFinding} speak={speak} />
+        )}
+
+        {activeTab === 'sessions' && hasSessions && (
+          <SessionsPanel rows={model.perSessionStats} narratives={model.narratives} sessionId={sessionId} speak={speak} />
+        )}
+
+        {activeTab === 'hands' && (
+          <HandsPanel
+            player={player}
+            isMerged={isMerged}
+            isViewer={isViewer}
+            showYear={model.showYear}
+            getLog={getLog}
+            onReplay={(hand, log) => setReplay({ hand, log, heroCards: hand.c1 && hand.c2 ? [hand.c1, hand.c2] : null })}
+            onOpenHands={onOpenHands}
+            speak={speak}
+          />
+        )}
+      </TabPanel>
+    </div>
+  );
+}
+
+// The coaching report for one player — a scouting report when it is not the
+// viewer. Renders flat (no panel of its own).
+//   player, isMerged, isViewer, handActionLogs, sessions, playerConfig   as before
+//   sessionId     the open session's id in a single-session view → "This session"
+//   onOpenHands   (query?) => void: opens the player's Hands section
 export default function CoachingReport({
   player,
   isMerged = false,
@@ -1026,229 +1747,22 @@ export default function CoachingReport({
   handActionLogs = {},
   sessions = [],
   playerConfig = null,
+  sessionId = null,
+  onOpenHands = null,
 }) {
-  const [collapsed, setCollapsed] = useState(false);
-  const [expandedKeyHands, setExpandedKeyHands] = useState(false);
-  const [expandedHandIdx, setExpandedHandIdx] = useState(null);
-  const [replay, setReplay] = useState(null);
-  const [handSearch, setHandSearch] = useState('');
-  const [expandedSearchIdx, setExpandedSearchIdx] = useState(null);
-
-  const searchResults = useMemo(() => {
-    const q = handSearch.trim();
-    if (!q) return [];
-    const parsed = parseHandQuery(q);
-    if (!parsed) return [];
-    return (player.handsHistory || []).filter(h => matchesHandQuery(h, parsed)).slice(0, 10);
-  }, [handSearch, player.handsHistory]);
-
-  const getLog = (h) => handActionLogs[h.sessionId ? `${h.sessionId}_${h.num}` : h.num] ?? h.actionLog ?? [];
-
-  const perSessionStats    = getPerSessionStats(sessions, player.name, playerConfig);
-  const hasSessionData     = perSessionStats.length >= 2;
-  const archetype          = styleArchetype(player);
-  const findings           = buildFindings(player);
-  const positionalFindings = buildPositionalFindings(player);
-  const sessionNarratives  = buildSessionNarratives(perSessionStats);
-  const focusItems         = buildNextSessionFocus(findings, positionalFindings, sessionNarratives);
-
-  const wins     = findings.filter(f => f.kind === 'good');
-  const posWins  = positionalFindings.filter(f => f.kind === 'good');
-  const leaks    = [...findings, ...positionalFindings].filter(f => f.kind === 'leak');
-  const variance = findings.filter(f => f.kind === 'variance');
-  const keyHands = rankKeyHands(player, getLog);
-  const hasAnyKnownCards = keyHands.length > 0;
-
-  const Header = (
-    <div className="cr-header">
-      <div className="section-title" style={{ fontSize: '0.9rem', margin: 0 }}>
-        📚 Coaching Report
-        <span className="cr-header-name" style={{ fontWeight: 400, color: 'var(--muted)', marginLeft: 8 }}>
-          for {player.name}
-        </span>
-      </div>
-      <button
-        className="btn btn-ghost cr-collapse-btn"
-        onClick={() => setCollapsed(c => !c)}
-        aria-expanded={!collapsed}
-      >
-        {collapsed ? 'Show ▾' : 'Hide ▴'}
-      </button>
-    </div>
-  );
-
-  if (player.handsDealt < 10) {
-    return (
-      <div className="coaching-report">
-        {Header}
-        {!collapsed && (
-          <p style={{ color: 'var(--muted)', fontSize: '0.85rem', marginTop: 8 }}>
-            Not enough hands yet ({player.handsDealt} dealt). Coaching feedback needs at least 10 hands to be meaningful — play more or merge more sessions to populate this view.
-          </p>
-        )}
-      </div>
-    );
-  }
-
-  if (collapsed) {
-    return <div className="coaching-report">{Header}</div>;
-  }
-
-  const visibleKeyHands = expandedKeyHands ? keyHands : keyHands.slice(0, 3);
-
-  const scopeBlurb = isViewer
-    ? 'Every hand dealt to this player is in the dataset, so preflop entry decisions are graded too.'
-    : 'Action-by-action breakdowns are only available for hands this player took to showdown — preflop folds don\'t reveal cards.';
-
+  if (!player) return null;
+  // Keyed by player: open rows, the active tab and the search start fresh for each person.
   return (
-    <div className="coaching-report">
-      {replay && <HandReplayer log={replay.log} hand={replay.hand} heroName={replay.heroName} heroCards={replay.heroCards} onClose={() => setReplay(null)} />}
-      {Header}
-      <p className="cr-subtitle">
-        How {isViewer ? 'you' : player.name} played — and what poker theory says about it.
-        {isMerged && <> Numbers are aggregated across the selected sessions.</>} {scopeBlurb}
-      </p>
-
-      {/* Style archetype */}
-      <div className="cr-archetype">
-        <div className="cr-archetype-label">{isViewer ? 'Your style' : 'Their style'}</div>
-        <div className="cr-archetype-name">{archetype.name}</div>
-        <div className="cr-archetype-body">{archetype.body}</div>
-      </div>
-
-      {/* Next session focus — shown when there's something specific to work on */}
-      {focusItems.length > 0 && <FocusBox items={focusItems} />}
-
-      {/* Strengths / leaks grid */}
-      <div className="cr-findings-grid">
-        <div className="cr-findings-col">
-          <h4 className="cr-col-title cr-col-good">✓ What {isViewer ? 'you did' : 'they did'} well</h4>
-          {wins.length + posWins.length === 0 ? (
-            <p className="cr-empty">No clear strengths jumped out yet. With more hands the picture sharpens.</p>
-          ) : (
-            <ul className="cr-finding-list">
-              {[...wins, ...posWins].map((f, i) => (
-                <li key={i} className="cr-finding">
-                  <div className="cr-finding-title">{f.title}</div>
-                  <div className="cr-finding-body">{f.body}</div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-
-        <div className="cr-findings-col">
-          <h4 className="cr-col-title cr-col-leak">⚠ What to work on</h4>
-          {leaks.length === 0 ? (
-            <p className="cr-empty">No major leaks detected — numbers are within healthy bands. Focus on hand-reading and position from here.</p>
-          ) : (
-            <ul className="cr-finding-list">
-              {leaks.map((f, i) => (
-                <li key={i} className="cr-finding">
-                  <div className="cr-finding-title">{f.title}</div>
-                  <div className="cr-finding-body">{f.body}</div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </div>
-
-      {variance.length > 0 && (
-        <div className="cr-variance">
-          {variance.map((f, i) => (
-            <div key={i} className="cr-variance-row">
-              <div className="cr-finding-title">🎲 {f.title}</div>
-              <div className="cr-finding-body">{f.body}</div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Session-by-session breakdown — only in merged mode with ≥ 2 sessions */}
-      {hasSessionData && (
-        <div className="cr-session-section">
-          <SessionBreakdown sessionStats={perSessionStats} />
-          {sessionNarratives.length > 0 && (
-            <SessionNarratives narratives={sessionNarratives} />
-          )}
-        </div>
-      )}
-
-      {/* Key hands */}
-      {hasAnyKnownCards ? (
-        <div className="cr-key-hands">
-          <h4 className="cr-col-title">Key hands</h4>
-          <p className="cr-empty" style={{ marginBottom: 8 }}>
-            Highest-impact hands, weighted by pot size and misplays. Click a hand for the action-by-action breakdown with pot odds.
-          </p>
-          {visibleKeyHands.map((s, i) => (
-            <KeyHandCard
-              key={i}
-              scored={s}
-              isMerged={isMerged}
-              playerName={player.name}
-              getLog={getLog}
-              expanded={expandedHandIdx === i}
-              onToggle={() => setExpandedHandIdx(expandedHandIdx === i ? null : i)}
-              onReplay={(h, log) => setReplay({ log, hand: h, heroName: player.name, heroCards: h.c1 && h.c2 ? [h.c1, h.c2] : null })}
-            />
-          ))}
-          {keyHands.length > 3 && (
-            <button
-              className="btn btn-ghost cr-more-btn"
-              onClick={() => setExpandedKeyHands(v => !v)}
-            >
-              {expandedKeyHands ? 'Show fewer' : `Show ${keyHands.length - 3} more`}
-            </button>
-          )}
-        </div>
-      ) : (
-        <div className="cr-key-hands">
-          <h4 className="cr-col-title">Key hands</h4>
-          <p className="cr-empty">No hands with known hole cards yet — {isViewer ? 'play more hands' : 'this player needs to reach showdown'} for a per-hand breakdown.</p>
-        </div>
-      )}
-
-      {/* Hand search */}
-      <div className="cr-key-hands">
-        <h4 className="cr-col-title">🔍 Search hand history</h4>
-        <p className="cr-empty" style={{ marginBottom: 10 }}>
-          Look up any hand by number or hole cards for a full coaching breakdown.
-        </p>
-        <div className="cr-search-row">
-          <input
-            className="cr-search-input"
-            type="text"
-            placeholder="Hand # (e.g. 42) · hole cards (e.g. AA, AKs, KQ)"
-            value={handSearch}
-            onChange={e => { setHandSearch(e.target.value); setExpandedSearchIdx(null); }}
-          />
-          {handSearch && (
-            <button className="btn btn-ghost cr-search-clear" onClick={() => { setHandSearch(''); setExpandedSearchIdx(null); }}>✕</button>
-          )}
-        </div>
-        {handSearch.trim() && parseHandQuery(handSearch.trim()) === null && (
-          <p className="cr-empty" style={{ marginTop: 8 }}>
-            Unrecognised query — try a hand number like <code>42</code>, or hole cards like <code>AA</code>, <code>AKs</code>, <code>KQ</code>.
-          </p>
-        )}
-        {handSearch.trim() && parseHandQuery(handSearch.trim()) !== null && searchResults.length === 0 && (
-          <p className="cr-empty" style={{ marginTop: 8 }}>No matching hands found.</p>
-        )}
-        {searchResults.map((h, i) => (
-          <KeyHandCard
-            key={`${h.sessionId ?? ''}_${h.num}`}
-            scored={{ h, score: 0, tags: tagsForHand(h, player.name, getLog) }}
-            isMerged={isMerged}
-            playerName={player.name}
-            getLog={getLog}
-            expanded={expandedSearchIdx === i}
-            onToggle={() => setExpandedSearchIdx(expandedSearchIdx === i ? null : i)}
-            onReplay={(hand, log) => setReplay({ log, hand, heroName: player.name, heroCards: hand.c1 && hand.c2 ? [hand.c1, hand.c2] : null })}
-          />
-        ))}
-      </div>
-    </div>
+    <Report
+      key={player.name}
+      player={player}
+      isMerged={isMerged}
+      isViewer={isViewer}
+      handActionLogs={handActionLogs}
+      sessions={sessions}
+      playerConfig={playerConfig}
+      sessionId={sessionId}
+      onOpenHands={onOpenHands}
+    />
   );
 }

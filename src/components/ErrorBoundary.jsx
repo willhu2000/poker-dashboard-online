@@ -1,4 +1,5 @@
 import { Component } from 'react';
+import { Icon } from './ui.jsx';
 
 // Catches render-time errors in its subtree so one bad session/view can't blank
 // out the whole app. Provide a `fallback(error, reset)` render prop, or use the
@@ -22,10 +23,15 @@ export default class ErrorBoundary extends Component {
     if (this.state.error) {
       if (this.props.fallback) return this.props.fallback(this.state.error, this.reset);
       return (
-        <div className="error-boundary">
-          <h2>Something went wrong</h2>
-          <p>{String(this.state.error?.message || this.state.error)}</p>
-          <button className="btn btn-primary" onClick={this.reset}>Try again</button>
+        <div className="empty-state" role="alert">
+          <Icon name="alert" />
+          <h2 className="empty-title">Something went wrong</h2>
+          <p className="empty-body error-detail">{String(this.state.error?.message || this.state.error)}</p>
+          <div className="empty-actions">
+            <button type="button" className="btn" onClick={this.reset}>
+              <Icon name="refresh" />Try again
+            </button>
+          </div>
         </div>
       );
     }

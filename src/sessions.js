@@ -45,13 +45,16 @@ const KEY = 'poker-sessions'; // legacy localStorage key (data is migrated into 
 //       actually played; heads-up hands label the non-dealer BB instead of a
 //       second BTN; the redundant `rangeHands` array is gone (the range grid
 //       reads handsHistory).
+//  v14: hand categories hold the ranks their labels name — classifyHand was one
+//       rank off, filing KK under "Strong Pair (QQ/JJ)", JJ, 88 and 55 a bucket
+//       too low, and AJ under "Medium Ace"; luckiness now counts JJ as premium.
 //
 // Sessions that carry a `rawLog` self-heal on load (initSessions re-runs the
 // parser/analyser via migrateRecords), so they NEVER need a manual re-upload
 // again. Only legacy sessions saved without a rawLog can't auto-upgrade — those
 // are what hasOutdatedSessions() flags. (Split fields are still back-filled from
 // stored action logs for them too; see backfillSplitFields.)
-export const STATS_SCHEMA_VERSION = 13;
+export const STATS_SCHEMA_VERSION = 14;
 
 // ── In-memory session cache ───────────────────────────────────────────────────
 // IndexedDB is async, but the rest of the app expects synchronous reads. We keep
@@ -299,14 +302,184 @@ function backfillSplitFields(playerStats, logsByNum) {
   if (backfilled) playerStats.handsSplit = splitCount;
 }
 
+// ── Player config (playerConfig.js), shared by both mergeSessions paths ──────
+// Order matters and is the same everywhere: raw log name → alias → canonical,
+// hidden players dropped, renames applied last. Both paths call these helpers so
+// a single-session view and the all-time view can't disagree about who exists
+// or what they are called.
+
+// Raw log name → the name that player goes by in the merged data, i.e. their
+// key in `data.players`: alias first, then rename. Every name the merged data
+// carries goes through this — action logs, head-to-head rows, the names inside
+// hand histories — so a view can match any of them against a player. A hidden
+// player gets the name they would have had. Null when the config can't change
+// a name, so callers skip the work entirely.
+function displayNamer(playerConfig) {
+  const any = (map) => !!map && Object.keys(map).length > 0;
+  if (!any(playerConfig?.aliases) && !any(playerConfig?.renames)) return null;
+  return raw => resolveDisplayName(resolveAlias(raw, playerConfig), playerConfig);
+}
+
+// The naming helpers below never write to what they are given: a name that
+// changes produces a copy, and anything left as it was comes back as the very
+// same object. So a stored session is never altered through them, and data the
+// config doesn't touch is passed through as is.
+
+// `list` mapped through `fn`; the same array back when no element changed.
+function mapChanged(list, fn) {
+  let changed = false;
+  const out = list.map(item => {
+    const next = fn(item);
+    if (next !== item) changed = true;
+    return next;
+  });
+  return changed ? out : list;
+}
+
+// `obj` with the player names in `fields` resolved.
+function withNames(obj, fields, nameOf) {
+  if (!nameOf || !obj || typeof obj !== 'object') return obj;
+  let out = obj;
+  for (const field of fields) {
+    const raw = obj[field];
+    if (typeof raw !== 'string') continue;
+    const name = nameOf(raw);
+    if (name === raw) continue;
+    if (out === obj) out = { ...obj };
+    out[field] = name;
+  }
+  return out;
+}
+
+// `obj` with the array in `field` mapped through `fn`.
+function withList(obj, field, fn) {
+  const list = obj?.[field];
+  if (!Array.isArray(list)) return obj;
+  const next = mapChanged(list, fn);
+  return next === list ? obj : { ...obj, [field]: next };
+}
+
+// One action-log entry: the `players` meta entry names every seat plus the
+// dealer and the blinds; every other entry names at most the player acting,
+// which covers winners (`collect`) and shown hands (`show`).
+function namedLogEntry(entry, nameOf) {
+  if (entry?.type !== 'players') return withNames(entry, ['player'], nameOf);
+  const meta = withNames(entry, ['dealer', 'sb', 'bb'], nameOf);
+  return withList(meta, 'players', seat => withNames(seat, ['name'], nameOf));
+}
+
+function namedLog(log, nameOf) {
+  if (!nameOf || !Array.isArray(log)) return log;
+  return mapChanged(log, entry => namedLogEntry(entry, nameOf));
+}
+
+// One hand-history entry: the button and blinds, split partners, opponents'
+// shown cards, and the log itself on saves old enough to keep it on the hand.
+function namedHand(h, nameOf) {
+  if (!nameOf) return h;
+  let out = withNames(h, ['dealer', 'sb', 'bb'], nameOf);
+  out = withList(out, 'splitWith', name => (typeof name === 'string' ? nameOf(name) : name));
+  out = withList(out, 'opponents', opp => withNames(opp, ['name'], nameOf));
+  return withList(out, 'actionLog', entry => namedLogEntry(entry, nameOf));
+}
+
+// One bad beat / suck-out / cooler: the player on the other side of it.
+function namedHighlight(entry, nameOf) {
+  return withNames(entry, ['oppName'], nameOf);
+}
+
+// Fold `source` head-to-head records into `target`, keyed by the opponent's
+// resolved name, so the same person is one row whichever raw name they played
+// under and the row can be matched against the opponents in a hand history.
+// This only decides what an opponent is called: a hidden opponent keeps their
+// row.
+function addOpponents(target, source, nameOf) {
+  for (const [opp, rec] of Object.entries(source || {})) {
+    const oppName = nameOf ? nameOf(opp) : opp;
+    const cur = target[oppName] || (target[oppName] = { w: 0, l: 0 });
+    cur.w += rec.w || 0; cur.l += rec.l || 0;
+  }
+  return target;
+}
+
+// The single-session shortcut's version of the above: resolve the names inside
+// one stored player record, replacing only the lists and rows that change.
+function namePlayerData(p, nameOf) {
+  if (!nameOf) return;
+  p.handsHistory = mapChanged(p.handsHistory, h => namedHand(h, nameOf));
+  for (const list of ['badBeats', 'suckOuts', 'coolers']) {
+    if (Array.isArray(p[list])) p[list] = mapChanged(p[list], entry => namedHighlight(entry, nameOf));
+  }
+  if (Object.keys(p.vsOpponents || {}).some(opp => nameOf(opp) !== opp)) {
+    p.vsOpponents = addOpponents({}, p.vsOpponents, nameOf);
+  }
+}
+
+function dropHiddenPlayers(players, playerConfig) {
+  const hiddenSet = new Set(playerConfig?.hidden || []);
+  for (const name of Object.keys(players)) {
+    if (hiddenSet.has(name)) delete players[name];
+  }
+}
+
+// Re-key players from canonical names to display names.
+function applyRenames(players, playerConfig) {
+  if (!playerConfig?.renames) return;
+  for (const canonical of Object.keys(players)) {
+    const display = resolveDisplayName(canonical, playerConfig);
+    if (display !== canonical) {
+      players[display] = players[canonical];
+      players[display].name = display;
+      delete players[canonical];
+    }
+  }
+}
+
+// True when aliases map two of this session's raw names onto one canonical
+// player — the one case where a single session's records have to be summed.
+function aliasesCollide(stats, playerConfig) {
+  if (!playerConfig?.aliases) return false;
+  const seen = new Set();
+  for (const rawName of Object.keys(stats.players)) {
+    const name = resolveAlias(rawName, playerConfig);
+    if (seen.has(name)) return true;
+    seen.add(name);
+  }
+  return false;
+}
+
+// Alias resolution for one session whose aliases don't collide (see above), so
+// nothing needs summing: players are re-keyed raw → canonical. Leaves `stats`
+// untouched when no alias applies.
+function applyAliases(stats, playerConfig) {
+  if (!playerConfig?.aliases) return;
+  const players = {};
+  let rekeyed = false;
+  for (const [rawName, p] of Object.entries(stats.players)) {
+    const name = resolveAlias(rawName, playerConfig);
+    if (name !== rawName) { p.name = name; rekeyed = true; }
+    players[name] = p;
+  }
+  // A fresh map (rather than re-keying in place) keeps the original player
+  // order and can't clobber a player whose own name is another's alias target.
+  if (rekeyed) stats.players = players;
+}
+
 export function mergeSessions(sessions, playerConfig = null) {
   if (!sessions.length) return null;
-  if (sessions.length === 1) {
+  const nameOf = displayNamer(playerConfig);
+  // Single-session shortcut: the stored stats are already complete, so they are
+  // returned as analysed and only tagged, re-keyed and run through player
+  // config. The exception is a session where aliases merge two raw names into
+  // one player — those records must be summed and re-derived, which is the
+  // accumulator's job below.
+  if (sessions.length === 1 && !aliasesCollide(sessions[0].stats, playerConfig)) {
     const session = sessions[0];
     const stats = session.stats;
     // Tag hands with session metadata for single session too (for consistency).
     // `stats.handActionLogs` is still hand-number keyed here (re-keyed below), so
-    // back-fill split fields before that happens.
+    // back-fill split fields before that happens — and before any name inside a
+    // player's data is resolved, because the back-fill matches raw log names.
     for (const player of Object.values(stats.players)) {
       backfillSplitFields(player, stats.handActionLogs);
       player.handsHistory.forEach(h => {
@@ -325,24 +498,19 @@ export function mergeSessions(sessions, playerConfig = null) {
         c.sessionId = session.id;
         c.sessionDate = session.gameDate || session.uploadedAt?.split('T')[0];
       });
+      namePlayerData(player, nameOf);
     }
-    // Build session-prefixed action log map so PlayerDetail can look up by {sessionId}_{num}
+    // Build session-prefixed action log map so PlayerDetail can look up by
+    // {sessionId}_{num}, with the names in each log matching `players`' keys.
     const handActionLogs = {};
     for (const [num, log] of Object.entries(stats.handActionLogs || {})) {
-      handActionLogs[`${session.id}_${num}`] = log;
+      handActionLogs[`${session.id}_${num}`] = namedLog(log, nameOf);
     }
     stats.handActionLogs = handActionLogs;
-    // Apply renames in single-session path too
-    if (playerConfig?.renames) {
-      for (const canonical of Object.keys(stats.players)) {
-        const display = resolveDisplayName(canonical, playerConfig);
-        if (display !== canonical) {
-          stats.players[display] = stats.players[canonical];
-          stats.players[display].name = display;
-          delete stats.players[canonical];
-        }
-      }
-    }
+    // Player config, in the same order as the multi-session path below.
+    applyAliases(stats, playerConfig);
+    dropHiddenPlayers(stats.players, playerConfig);
+    applyRenames(stats.players, playerConfig);
     return stats;
   }
 
@@ -352,9 +520,10 @@ export function mergeSessions(sessions, playerConfig = null) {
 
   for (const session of sessions) {
     // Collect this session's action logs under session-prefixed keys to avoid
-    // hand-number collisions between sessions (each session restarts from #1).
+    // hand-number collisions between sessions (each session restarts from #1),
+    // with the names in each log matching `players`' keys.
     for (const [num, log] of Object.entries(session.stats.handActionLogs || {})) {
-      handActionLogs[`${session.id}_${num}`] = log;
+      handActionLogs[`${session.id}_${num}`] = namedLog(log, nameOf);
     }
     const sessionDate = session.gameDate || session.uploadedAt?.split('T')[0];
     const sessionId = session.id;
@@ -403,11 +572,12 @@ export function mergeSessions(sessions, playerConfig = null) {
       // pre-v2 stats payloads (handled separately by the outdated-session banner).
       p.effectiveCashOut += (sp.effectiveCashOut != null ? sp.effectiveCashOut : sp.cashOut) || 0;
       p.shownHands    = p.shownHands.concat(sp.shownHands || []);
-      // Tag hands with session metadata as we concat
-      const taggedHistory = (sp.handsHistory || []).map(h => ({ ...h, sessionId, sessionDate }));
-      const taggedBadBeats = (sp.badBeats || []).map(bb => ({ ...bb, sessionId, sessionDate }));
-      const taggedSuckOuts = (sp.suckOuts || []).map(so => ({ ...so, sessionId, sessionDate }));
-      const taggedCoolers = (sp.coolers || []).map(c => ({ ...c, sessionId, sessionDate }));
+      // Tag hands with session metadata as we concat, resolving the names
+      // they carry on the way.
+      const taggedHistory = (sp.handsHistory || []).map(h => ({ ...namedHand(h, nameOf), sessionId, sessionDate }));
+      const taggedBadBeats = (sp.badBeats || []).map(bb => ({ ...namedHighlight(bb, nameOf), sessionId, sessionDate }));
+      const taggedSuckOuts = (sp.suckOuts || []).map(so => ({ ...namedHighlight(so, nameOf), sessionId, sessionDate }));
+      const taggedCoolers = (sp.coolers || []).map(c => ({ ...namedHighlight(c, nameOf), sessionId, sessionDate }));
       p.handsHistory  = p.handsHistory.concat(taggedHistory);
       p.badBeats      = p.badBeats.concat(taggedBadBeats);
       p.suckOuts      = p.suckOuts.concat(taggedSuckOuts);
@@ -435,19 +605,11 @@ export function mergeSessions(sessions, playerConfig = null) {
       for (const [size, cnt] of Object.entries(sp.bbCounts || {})) {
         p.bbCounts[size] = (p.bbCounts[size] || 0) + cnt;
       }
-      for (const [opp, rec] of Object.entries(sp.vsOpponents || {})) {
-        const oppName = resolveAlias(opp, playerConfig); // group the same opponent across sessions
-        const cur = p.vsOpponents[oppName] || (p.vsOpponents[oppName] = { w: 0, l: 0 });
-        cur.w += rec.w || 0; cur.l += rec.l || 0;
-      }
+      addOpponents(p.vsOpponents, sp.vsOpponents, nameOf); // group the same opponent across sessions
     }
   }
 
-  // Remove hidden players
-  const hiddenSet = new Set(playerConfig?.hidden || []);
-  for (const name of Object.keys(players)) {
-    if (hiddenSet.has(name)) delete players[name];
-  }
+  dropHiddenPlayers(players, playerConfig);
 
   for (const p of Object.values(players)) {
     const h = p.handsDealt || 1;
@@ -465,17 +627,7 @@ export function mergeSessions(sessions, playerConfig = null) {
     p.tightness = Math.max(0, Math.min(100, Math.round(100 - p.vpip)));
   }
 
-  // Apply renames: re-key players from canonical names to display names
-  if (playerConfig?.renames) {
-    for (const canonical of Object.keys(players)) {
-      const display = resolveDisplayName(canonical, playerConfig);
-      if (display !== canonical) {
-        players[display] = players[canonical];
-        players[display].name = display;
-        delete players[canonical];
-      }
-    }
-  }
+  applyRenames(players, playerConfig);
 
   return { players, handCount, handActionLogs };
 }

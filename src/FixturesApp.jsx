@@ -4,6 +4,8 @@ import { mergeSessions, STATS_SCHEMA_VERSION } from './sessions.js';
 import * as fixtures from './testFixtures.js';
 import Dashboard from './components/Dashboard.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
+import { Icon } from './components/ui.jsx';
+import { setColorRoster } from './colors.js';
 
 // Dev-only dashboard that renders each test fixture (src/testFixtures.js) through
 // the real Dashboard/PlayerDetail — a living catalog of the mock log data and a
@@ -39,6 +41,16 @@ function fixtureToData(name, rows) {
 
 const noop = () => {};
 
+function Problem({ title, error }) {
+  return (
+    <div className="empty-state" role="alert">
+      <Icon name="alert" />
+      <h2 className="empty-title">{title}</h2>
+      <p className="empty-body error-detail">{String(error?.message || error)}</p>
+    </div>
+  );
+}
+
 export default function FixturesApp() {
   // Build every fixture's data once (fresh analyseLog each, so mergeSessions
   // never re-processes the same stats object).
@@ -53,70 +65,80 @@ export default function FixturesApp() {
 
   const [selected, setSelected] = useState(FIXTURES[0]?.[0] ?? null);
   const entry = selected ? datas[selected] : null;
+  // The real app registers everyone it knows; here that is the fixture's own
+  // players. Without it colours fall back to a hash of the name and collide.
+  setColorRoster(entry?.data ? Object.keys(entry.data.players) : []);
+  const index = FIXTURES.findIndex(([name]) => name === selected);
+  const step = (by) => setSelected(FIXTURES[(index + by + FIXTURES.length) % FIXTURES.length][0]);
 
-  const tabGroup = (list) => (
-    <div className="fixtures-tabs">
-      {list.map(([n]) => (
-        <button
-          key={n}
-          className={`fixtures-tab${selected === n ? ' active' : ''}`}
-          onClick={() => setSelected(n)}
-        >
-          {n.startsWith('GEN_') ? prettyLabel(n) : n}
-        </button>
-      ))}
-    </div>
-  );
+  const options = (list) => list.map(([name]) => (
+    <option key={name} value={name}>{name.startsWith('GEN_') ? prettyLabel(name) : name}</option>
+  ));
 
   return (
-    <div className="app">
-      <div className="fixtures-bar">
-        <span className="fixtures-title">🧪 Fixture dashboard</span>
-        <span className="fixtures-hint">render the test fixtures through the real UI</span>
-        {SESSIONS.length > 0 && (
-          <div className="fixtures-group">
-            <span className="fixtures-group-label">20-hand sessions</span>
-            {tabGroup(SESSIONS)}
-          </div>
-        )}
-        {SCENARIOS.length > 0 && (
-          <div className="fixtures-group">
-            <span className="fixtures-group-label">scenarios (1 hand)</span>
-            {tabGroup(SCENARIOS)}
-          </div>
-        )}
-      </div>
-
-      {!entry && <div className="loading-screen">No fixtures found.</div>}
-      {entry?.error && (
-        <div className="error-boundary">
-          <h2>{selected} failed to analyse</h2>
-          <p>{String(entry.error?.message || entry.error)}</p>
+    <div className="app-shell fixtures">
+      {/* Built on the app's top-bar frame so the dashboard's own sticky bar
+          parks under it exactly as it does in the real shell. */}
+      <header className="topnav fixtures-bar">
+        <div className="topnav-inner">
+          <span className="brand">
+            <span className="brand-mark"><Icon name="spade" /></span>
+            <span className="brand-name">Fixtures</span>
+          </span>
+          {FIXTURES.length > 0 && (
+            <div className="fixtures-picker">
+              <button type="button" className="btn btn-icon" aria-label="Previous fixture" onClick={() => step(-1)}>
+                <Icon name="chevron-left" />
+              </button>
+              <select
+                className="select"
+                aria-label="Fixture"
+                value={selected ?? ''}
+                onChange={e => setSelected(e.target.value)}
+              >
+                {SESSIONS.length > 0 && <optgroup label="Generated sessions">{options(SESSIONS)}</optgroup>}
+                {SCENARIOS.length > 0 && <optgroup label="Scenarios (one hand)">{options(SCENARIOS)}</optgroup>}
+              </select>
+              <button type="button" className="btn btn-icon" aria-label="Next fixture" onClick={() => step(1)}>
+                <Icon name="chevron-right" />
+              </button>
+              <span className="muted nowrap num only-wide">{index + 1} of {FIXTURES.length}</span>
+            </div>
+          )}
+          <span className="t-caption fixtures-hint">Test fixtures through the real dashboard</span>
         </div>
-      )}
-      {entry?.data && (
-        <ErrorBoundary key={selected} fallback={(err) => (
-          <div className="error-boundary"><h2>Render error</h2><p>{String(err?.message || err)}</p></div>
-        )}>
-          <Dashboard
-            data={entry.data}
-            fileName={selected}
-            isMerged={false}
-            sessionCount={1}
-            selectedIds={[selected]}
-            allSessions={[]}
-            viewerNames={[]}
-            onBack={noop}
-            onViewMerged={noop}
-            onViewTrends={noop}
-            onUpdateSessions={noop}
-            onAddSession={noop}
-            playerConfig={null}
-            onPlayerConfigChange={noop}
-            error={null}
-          />
-        </ErrorBoundary>
-      )}
+      </header>
+
+      <main className="page">
+        {!entry && (
+          <div className="empty-state">
+            <Icon name="file" />
+            <div className="empty-title">No fixtures found</div>
+            <div className="empty-body">Array exports of src/testFixtures.js show up here.</div>
+          </div>
+        )}
+        {entry?.error && <Problem title={`${selected} failed to analyse`} error={entry.error} />}
+        {entry?.data && (
+          <ErrorBoundary key={selected} fallback={(err) => <Problem title="Render error" error={err} />}>
+            <Dashboard
+              data={entry.data}
+              fileName={selected}
+              isMerged={false}
+              sessionCount={1}
+              selectedIds={[selected]}
+              allSessions={[]}
+              viewerNames={[]}
+              onViewMerged={noop}
+              onViewTrends={noop}
+              onUpdateSessions={noop}
+              onAddSession={noop}
+              playerConfig={null}
+              onPlayerConfigChange={noop}
+              error={null}
+            />
+          </ErrorBoundary>
+        )}
+      </main>
     </div>
   );
 }
