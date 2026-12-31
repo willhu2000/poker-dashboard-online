@@ -1,6 +1,9 @@
+import 'fake-indexeddb/auto'; // first: the schema-migration test at the end starts from a stored session
 import { describe, it, expect } from 'vitest';
 import { analyseLog } from './stats.js';
-import { mergeSessions } from './sessions.js';
+import { parseLog } from './parser.js';
+import { idbPut, idbGetAll } from './idb.js';
+import { mergeSessions, initSessions, loadSessions, hasOutdatedSessions, STATS_SCHEMA_VERSION } from './sessions.js';
 import { buildReplayFrames } from './replayEngine.js';
 import * as fixtures from './testFixtures.js';
 
@@ -125,7 +128,7 @@ function sessionOf(rows, id = 's1', viewer = null) {
     handCount: stats.handCount,
     playerNames: Object.keys(stats.players),
     viewerName: viewer,
-    schemaVersion: 13,
+    schemaVersion: STATS_SCHEMA_VERSION,
     stats,
   };
 }
@@ -616,5 +619,132 @@ describe('mergeSessions — config that does not touch the session', () => {
         }
       });
     });
+  });
+});
+
+// ── Schema v14: hand categories ───────────────────────────────────────────────
+// classifyHand used to file six hands a bucket away from their label. Category
+// tallies and luckiness are part of the stored stats, so sessions saved at v13
+// carry the old numbers until they are re-analysed from their raw log.
+
+describe('schema v14 — stored hand categories are re-derived on startup', () => {
+  // One showdown holding each of the six hands, one per player.
+  const LINES = [
+    ...['Kings @ k', 'Jacks @ j', 'Eights @ e', 'Fives @ f', 'SuitedAJ @ s', 'OffsuitAJ @ o']
+      .map(who => `The player "${who}" joined the game with a stack of 1000`),
+    '-- starting hand #1 (id: v14a)',
+    'Player stacks: #1 "Kings @ k" (1000) | #2 "Jacks @ j" (1000) | #3 "Eights @ e" (1000) | #4 "Fives @ f" (1000) | #5 "SuitedAJ @ s" (1000) | #6 "OffsuitAJ @ o" (1000)',
+    '"OffsuitAJ @ o" is the dealer',
+    '"Kings @ k" posts a small blind of 5',
+    '"Jacks @ j" posts a big blind of 10',
+    '"Eights @ e" calls 10',
+    '"Fives @ f" calls 10',
+    '"SuitedAJ @ s" calls 10',
+    '"OffsuitAJ @ o" calls 10',
+    '"Kings @ k" calls 10',
+    '"Jacks @ j" checks',
+    'Flop:  [2♣, 7♦, 9♠]',
+    'Turn:  [2♣, 7♦, 9♠, Q♥]',
+    'River:  [2♣, 7♦, 9♠, Q♥, 3♦]',
+    '"Kings @ k" shows a K♠, K♥.',
+    '"Jacks @ j" shows a J♣, J♦.',
+    '"Eights @ e" shows a 8♠, 8♥.',
+    '"Fives @ f" shows a 5♠, 5♥.',
+    '"SuitedAJ @ s" shows a A♠, J♠.',
+    '"OffsuitAJ @ o" shows a A♦, J♥.',
+    '"Kings @ k" collected 60 from pot',
+    '-- ending hand #1 --',
+  ];
+  const CSV = 'entry,at,order\n' + LINES
+    .map((entry, i) => `"${entry.replaceAll('"', '""')}",2026-02-11T20:00:00.000Z,${i + 1}`)
+    .join('\n');
+
+  // What each player's one shown hand was tallied as, then and now.
+  const V13 = {
+    Kings: 'Strong Pair (QQ/JJ)',
+    Jacks: 'Medium Pair (TT-88)',
+    Eights: 'Small Pair (77-55)',
+    Fives: 'Micro Pair (44-22)',
+    SuitedAJ: 'Medium Ace suited',
+    OffsuitAJ: 'Medium Ace offsuit',
+  };
+  const V14 = {
+    Kings: 'Premium Pair (AA/KK)',
+    Jacks: 'Strong Pair (QQ/JJ)',
+    Eights: 'Medium Pair (TT-88)',
+    Fives: 'Small Pair (77-55)',
+    SuitedAJ: 'Strong Ace (AQs/AJs)',
+    OffsuitAJ: 'Strong Ace (AQo/AJo)',
+  };
+  const tallies = (stats) => Object.fromEntries(
+    Object.values(stats.players).map(p => [p.name, p.handCategories]),
+  );
+  const asTallies = (labels) => Object.fromEntries(
+    Object.entries(labels).map(([name, label]) => [name, { [label]: 1 }]),
+  );
+
+  // The session as v13 stored it: today's analysis, with the category tallies
+  // and the luckiness they feed put back to what the old thresholds produced.
+  function storedAtV13(id, rawLog) {
+    const stats = analyseLog(parseLog(CSV));
+    for (const p of Object.values(stats.players)) {
+      p.handCategories = { [V13[p.name]]: 1 };
+      // Jacks were not a premium hand then (kings were, as a "Strong Pair").
+      if (p.name === 'Jacks') { p.premiumHandsShown = 0; p.luckiness = 0; }
+    }
+    return {
+      id,
+      fileName: 'poker-02-11-2026',
+      gameDate: '2026-02-11',
+      uploadedAt: '2026-02-11T23:00:00.000Z',
+      handCount: stats.handCount,
+      playerNames: Object.keys(stats.players),
+      viewerName: null,
+      contentHash: `hash-${id}`,
+      schemaVersion: 13,
+      stats,
+      ...(rawLog ? { rawLog } : {}),
+    };
+  }
+
+  it('analyses the log into the categories the labels name', () => {
+    const stats = analyseLog(parseLog(CSV));
+    expect(tallies(stats)).toEqual(asTallies(V14));
+    expect(stats.players.Jacks).toMatchObject({ premiumHandsShown: 1, allHandsShown: 1, luckiness: 100 });
+    expect(stats.players.Eights).toMatchObject({ premiumHandsShown: 0, allHandsShown: 1, luckiness: 0 });
+  });
+
+  it('heals a v13 session that kept its raw log, and flags one that did not', async () => {
+    expect(STATS_SCHEMA_VERSION).toBeGreaterThanOrEqual(14);
+    const withLog = storedAtV13('v13-with-log', CSV);
+    const withoutLog = storedAtV13('v13-without-log', null);
+    expect(tallies(withLog.stats)).toEqual(asTallies(V13));
+    await idbPut(withLog);
+    await idbPut(withoutLog);
+
+    await initSessions(); // startup: migrateRecords re-analyses what it can
+    const loaded = Object.fromEntries(loadSessions().map(s => [s.id, s]));
+
+    // Re-derived from the raw log, with no re-upload.
+    const healed = loaded['v13-with-log'];
+    expect(healed.schemaVersion).toBe(STATS_SCHEMA_VERSION);
+    expect(tallies(healed.stats)).toEqual(asTallies(V14));
+    expect(healed.stats.players.Jacks).toMatchObject({ premiumHandsShown: 1, luckiness: 100 });
+    expect(healed.stats.players.Kings).toMatchObject({ premiumHandsShown: 1, luckiness: 100 });
+    // …which is what a view of that session then shows.
+    expect(tallies(mergeSessions([healed], null))).toEqual(asTallies(V14));
+
+    // The healed record is written back, raw log and all — not just patched in memory.
+    const persisted = (await idbGetAll()).find(s => s.id === 'v13-with-log');
+    expect(persisted.schemaVersion).toBe(STATS_SCHEMA_VERSION);
+    expect(tallies(persisted.stats)).toEqual(asTallies(V14));
+    expect(persisted.rawLog).toBe(CSV);
+
+    // Without a raw log there is nothing to re-analyse: the old tallies stay,
+    // and the session is what the "re-upload" banner is for.
+    const stuck = loaded['v13-without-log'];
+    expect(stuck.schemaVersion).toBe(13);
+    expect(tallies(stuck.stats)).toEqual(asTallies(V13));
+    expect(hasOutdatedSessions()).toBe(true);
   });
 });

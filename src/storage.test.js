@@ -133,7 +133,7 @@ describe('v13 migration', () => {
     const sessions = await import('./sessions.js?v13');
     await sessions.initSessions();
     const migrated = sessions.loadSessions().find(s => s.id === 'legacy-v8');
-    expect(migrated.schemaVersion).toBe(13);
+    expect(migrated.schemaVersion).toBe(sessions.STATS_SCHEMA_VERSION); // healed to current, not pinned at 13
     const hand = migrated.stats.players.Alice.handsHistory[0];
     expect(hand.entry).toBe('raise');
     expect(hand.pos).toBe('BTN'); // heads-up, the dealer is the small blind

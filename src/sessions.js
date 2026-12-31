@@ -45,13 +45,16 @@ const KEY = 'poker-sessions'; // legacy localStorage key (data is migrated into 
 //       actually played; heads-up hands label the non-dealer BB instead of a
 //       second BTN; the redundant `rangeHands` array is gone (the range grid
 //       reads handsHistory).
+//  v14: hand categories hold the ranks their labels name — classifyHand was one
+//       rank off, filing KK under "Strong Pair (QQ/JJ)", JJ, 88 and 55 a bucket
+//       too low, and AJ under "Medium Ace"; luckiness now counts JJ as premium.
 //
 // Sessions that carry a `rawLog` self-heal on load (initSessions re-runs the
 // parser/analyser via migrateRecords), so they NEVER need a manual re-upload
 // again. Only legacy sessions saved without a rawLog can't auto-upgrade — those
 // are what hasOutdatedSessions() flags. (Split fields are still back-filled from
 // stored action logs for them too; see backfillSplitFields.)
-export const STATS_SCHEMA_VERSION = 13;
+export const STATS_SCHEMA_VERSION = 14;
 
 // ── In-memory session cache ───────────────────────────────────────────────────
 // IndexedDB is async, but the rest of the app expects synchronous reads. We keep

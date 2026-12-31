@@ -71,7 +71,8 @@ export function cardToString(card) {
   return card.rank + (suitSymbol[card.suit] || card.suit);
 }
 
-// Classify a two-card hand into a category
+// Classify a two-card hand into a category. A label that names its ranks holds
+// exactly those hands — parser.test.js checks every pair and every ace.
 export function classifyHand(c1, c2) {
   if (!c1 || !c2) return 'Unknown';
   const RANK_ORDER = ['2','3','4','5','6','7','8','9','10','J','Q','K','A'];
@@ -82,16 +83,19 @@ export function classifyHand(c1, c2) {
   const suited = c1.suit === c2.suit && c1.suit !== '?';
   const paired = r1 === r2;
   const gap = hi - lo;
+  // The lowest rank a bucket takes, written as the rank rather than its index
+  // so a threshold can't sit one rank away from its label.
+  const from = (rank) => RANK_ORDER.indexOf(rank);
 
   if (paired) {
-    if (hi >= 12) return 'Premium Pair (AA/KK)';
-    if (hi >= 10) return 'Strong Pair (QQ/JJ)';
-    if (hi >= 7) return 'Medium Pair (TT-88)';
-    if (hi >= 4) return 'Small Pair (77-55)';
+    if (hi >= from('K')) return 'Premium Pair (AA/KK)';
+    if (hi >= from('J')) return 'Strong Pair (QQ/JJ)';
+    if (hi >= from('8')) return 'Medium Pair (TT-88)';
+    if (hi >= from('5')) return 'Small Pair (77-55)';
     return 'Micro Pair (44-22)';
   }
   if (hi === 12 && lo === 11) return suited ? 'Premium (AKs)' : 'Premium (AKo)';
-  if (hi === 12 && lo >= 10) return suited ? 'Strong Ace (AQs/AJs)' : 'Strong Ace (AQo/AJo)';
+  if (hi === 12 && lo >= from('J')) return suited ? 'Strong Ace (AQs/AJs)' : 'Strong Ace (AQo/AJo)';
   if (hi === 12 && lo >= 7) return suited ? 'Medium Ace suited' : 'Medium Ace offsuit';
   if (hi === 12) return suited ? 'Weak Ace suited' : 'Weak Ace offsuit';
   if (hi >= 10 && gap <= 2) return suited ? 'Broadway suited' : 'Broadway offsuit';
